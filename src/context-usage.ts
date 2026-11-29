@@ -1,7 +1,8 @@
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { calibrateResponse, type ContextTokenEstimates, type ResponseCalibration } from "./context-calibration.ts";
-import { MessageCostCache, toolCallIds, type MessageKeyResolver } from "./context-costs.ts";
+import { MessageCostCache, type MessageKeyResolver } from "./context-costs.ts";
+import { toolCallSignature } from "./selection-history.ts";
 
 type SnapshotMessage = {
 	message: AgentMessage;
@@ -48,13 +49,6 @@ function stableValue(value: unknown): unknown {
 			.map(([key, child]) => [key, stableValue(child)]));
 	}
 	return value;
-}
-
-// Matches cut provenance: an assistant's timestamp plus its complete call-ID list.
-function toolCallSignature(message: AgentMessage): string | undefined {
-	if (message.role !== "assistant") return undefined;
-	const ids = toolCallIds(message.content);
-	return ids.length === 0 ? undefined : `${message.timestamp}\u0000${JSON.stringify(ids)}`;
 }
 
 function countSignatures(messages: Iterable<AgentMessage>): Map<string, number> {
