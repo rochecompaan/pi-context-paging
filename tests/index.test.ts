@@ -491,6 +491,40 @@ test("keeps an active tool exchange whose saved assistant was rewritten by an ea
 	assert.deepEqual(selection.messages, [request, outgoing, toolResult]);
 });
 
+test("a rewritten tool call moved out of saved order does not displace the newest unread result", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 800 } },
+		projectTrusted: false,
+	});
+	const request = user("ACTIVE_REQUEST");
+	const thinkingCall = (id: string, thinking: string, timestamp: number) => ({
+		role: "assistant" as const,
+		content: [
+			{ type: "thinking" as const, thinking, thinkingSignature: `{"id":"rs_${id}"}` },
+			{ type: "toolCall" as const, id, name: "read", arguments: { path: `${id}.ts` } },
+		],
+		timestamp,
+	});
+	const label = "\u001b[38;2;167;152;215mThinking:\u001b[39m ";
+	const older = thinkingCall("older-call", `${label}**Older**`, 1);
+	const olderResult = result("older-call", `OLDER_RESULT ${"x".repeat(1_600)}`);
+	const newest = thinkingCall("newest-call", `${label}**Newest**`, 2);
+	const newestResult = result("newest-call", `NEWEST_RESULT ${"x".repeat(1_600)}`);
+	harness.setBranch([
+		entry("request", request), entry("older", older), entry("older-result", olderResult),
+		entry("newest", newest), entry("newest-result", newestResult),
+	]);
+	// An earlier handler strips the older label and moves that exchange after the newest one.
+	const movedOlder = thinkingCall("older-call", "**Older**", 1);
+
+	const selection = await emit(harness, "context", {
+		messages: [request, newest, newestResult, movedOlder, olderResult],
+	}) as any;
+
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasMarker(selection.messages, "NEWEST_RESULT"), true, "the newest unread result reaches the model");
+});
+
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {
 	const harness = createHarness({
 		globalSettings: { contextPaging: { enabled: true, tokenBudget: 400 } },

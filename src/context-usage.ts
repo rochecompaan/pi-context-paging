@@ -60,6 +60,17 @@ function countSignatures(messages: Iterable<AgentMessage>): Map<string, number> 
 	return counts;
 }
 
+/** Saved positions of assistants whose tool-call signature occurs exactly once in the session. */
+function uniqueSignaturePositions(messages: readonly AgentMessage[]): Map<string, number> {
+	const counts = countSignatures(messages);
+	const positions = new Map<string, number>();
+	messages.forEach((message, index) => {
+		const signature = toolCallSignature(message);
+		if (signature !== undefined && counts.get(signature) === 1) positions.set(signature, index);
+	});
+	return positions;
+}
+
 /** Links a successful provider response to the exact context snapshot selected for it. */
 export class ContextUsageTracker {
 	private pending: SelectedRequest | undefined;
@@ -138,21 +149,31 @@ export class ContextUsageTracker {
 	}
 
 	outgoingOnly(messages: readonly AgentMessage[], persistentMessages: readonly AgentMessage[]): boolean[] {
-		const snapshot = this.snapshot(messages, persistentMessages);
+		const positions = this.persistentPositions(messages, persistentMessages);
 		// Earlier context handlers may rewrite a saved tool call, such as display labels stripped
 		// from thinking text. Marking it outgoing would leave its saved results looking orphaned in
-		// the active turn. Accept the rewrite only as the one candidate for one unclaimed saved
-		// assistant, so a reused call ID never inherits another exchange's provenance. Results keep
-		// exact matching: a recovered result must be costed by its replacement text.
-		const saved = countSignatures(persistentMessages);
-		const claimed = new Set(snapshot.filter(({ persistent }) => persistent)
-			.map(({ message }) => toolCallSignature(message)));
-		const candidates = countSignatures(snapshot.filter(({ persistent }) => !persistent).map(({ message }) => message));
-		return snapshot.map(({ message, persistent }) => {
-			if (persistent) return false;
+		// the active turn. Accept the rewrite only as the one outgoing assistant with the signature of
+		// one saved assistant, at a saved position between its neighbouring matches. A reused call ID
+		// or a moved exchange must never become the last saved exchange in place of the newest one.
+		// Results keep exact matching: a recovered result must be costed by its replacement text.
+		const saved = uniqueSignaturePositions(persistentMessages);
+		const outgoing = countSignatures(messages);
+		const nextExact = new Array<number>(messages.length);
+		for (let index = messages.length - 1, next = persistentMessages.length; index >= 0; index--) {
+			nextExact[index] = next;
+			if (positions[index]! >= 0) next = positions[index]!;
+		}
+		let previous = -1;
+		return messages.map((message, index) => {
+			if (positions[index]! >= 0) {
+				previous = positions[index]!;
+				return false;
+			}
 			const signature = toolCallSignature(message);
-			return signature === undefined || claimed.has(signature)
-				|| saved.get(signature) !== 1 || candidates.get(signature) !== 1;
+			const position = signature === undefined || outgoing.get(signature) !== 1 ? undefined : saved.get(signature);
+			if (position === undefined || position <= previous || position >= nextExact[index]!) return true;
+			previous = position;
+			return false;
 		});
 	}
 
@@ -195,18 +216,26 @@ export class ContextUsageTracker {
 	}
 
 	private snapshot(messages: readonly AgentMessage[], persistentMessages = messages): SnapshotMessage[] {
+		const positions = this.persistentPositions(messages, persistentMessages);
+		return messages.map((message, index) => message.role === "system"
+			? { message, fingerprint: this.fingerprint(message), tokens: 0, persistent: false }
+			: { message, fingerprint: this.fingerprint(message), tokens: this.estimate(message), persistent: positions[index]! >= 0 });
+	}
+
+	/** Saved index of each exact in-order match, or -1 for system and outgoing-only messages. */
+	private persistentPositions(messages: readonly AgentMessage[], persistentMessages: readonly AgentMessage[]): number[] {
 		let persistentIndex = 0;
 		return messages.map((message) => {
+			if (message.role === "system") return -1;
 			const fingerprint = this.fingerprint(message);
-			if (message.role === "system") return { message, fingerprint, tokens: 0, persistent: false };
 			let candidateIndex = persistentIndex;
 			while (
 				candidateIndex < persistentMessages.length
 				&& this.fingerprint(persistentMessages[candidateIndex]!) !== fingerprint
 			) candidateIndex++;
-			const persistent = candidateIndex < persistentMessages.length;
-			if (persistent) persistentIndex = candidateIndex + 1;
-			return { message, fingerprint, tokens: this.estimate(message), persistent };
+			if (candidateIndex === persistentMessages.length) return -1;
+			persistentIndex = candidateIndex + 1;
+			return candidateIndex;
 		});
 	}
 
