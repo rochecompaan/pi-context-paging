@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-	buildSessionProjection, estimateTokens,
+	buildSessionProjection, convertToLlm, estimateTokens,
 	type RegisteredCommand, type SessionBeforeForkEvent, type SessionBeforeSwitchEvent, type SessionBeforeTreeEvent,
 } from "@earendil-works/pi-coding-agent";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { ContextCutState } from "../src/context-cut.ts";
 import { ContextUsageTracker } from "../src/context-usage.ts";
@@ -561,29 +562,53 @@ test("replaying a cut after turn completion keeps a rewritten call and its repla
 	assert.equal(hasMarker(completed.messages, "NEXT_REQUEST"), true);
 });
 
-test("after a trim, the usage Pi reads from kept assistant messages describes the trimmed request", async () => {
+// The reply was measured while the old request was still in context, so its usage counts it.
+const staleUsage = () => Object.freeze({ input: 1_100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 1_150 });
+
+async function trimWithStaleUsage(t: any, beforeReply: readonly object[] = []) {
 	const harness = createHarness({
 		globalSettings: { contextPaging: { enabled: true, tokenBudget: 1_200, trimToTokens: 800 } },
 		projectTrusted: false,
 	});
-	// The reply was measured while the old request was still in context, so its usage counts it.
-	const staleUsage = { input: 1_100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 1_150 };
-	const midReply = assistant("MID_REPLY", staleUsage);
+	const records = t.mock.method(ContextUsageTracker.prototype, "recordSelection");
+	const midReply = assistant("MID_REPLY", staleUsage());
 	const messages = [
 		user(`OLD_REQUEST ${"x".repeat(4_000)}`), assistant("OLD_REPLY"),
-		user("MID_REQUEST"), midReply, user(`NEW_REQUEST ${"n".repeat(1_200)}`),
+		user("MID_REQUEST"), ...beforeReply, midReply, user(`NEW_REQUEST ${"n".repeat(1_200)}`),
 	];
 	harness.setBranch(messages.map((message, index) => entry(`entry-${index}`, message)));
-
 	const selection = await emit(harness, "context", { messages }) as any;
-
 	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
 	assert.equal(hasMarker(selection.messages, "OLD_REQUEST"), false, "paging trims the old request");
 	assert.equal(hasMarker(selection.messages, "MID_REPLY"), true);
-	// Pi caps the reply from this estimate, so it must not count the trimmed request.
-	assert.ok(estimateContextTokens(selection.messages).tokens <= 1_200,
-		`Pi estimates ${estimateContextTokens(selection.messages).tokens} tokens for a request within the 1,200-token budget`);
-	assert.deepEqual(midReply.usage, staleUsage, "the saved message keeps its measured usage");
+	// Without measured context usage, the paging estimate is resident input plus each selected message.
+	const [recorded, residentTokens] = records.mock.calls.at(-1)!.arguments as [any[], number];
+	const pagingEstimate = residentTokens + recorded.reduce((total, message) => total + estimateTokens(message), 0);
+	return { selection, midReply, pagingEstimate, recorded };
+}
+
+test("after a trim, the usage Pi reads from kept assistant messages describes the trimmed request", async (t) => {
+	const { selection, midReply, pagingEstimate, recorded } = await trimWithStaleUsage(t);
+
+	// Pi caps the reply from this estimate, so it must match the paging estimate of the trimmed request.
+	assert.equal(estimateContextTokens(convertToLlm(selection.messages)).tokens, pagingEstimate);
+	assert.deepEqual(midReply.usage, staleUsage(), "the saved message keeps its measured usage");
+	const tracked = recorded.find((message) => marker(message) === "MID_REPLY");
+	assert.deepEqual(tracked.usage, staleUsage(), "the usage tracker records the measured usage");
+});
+
+test("after a trim, output left out of the provider request takes no room from the reply", async (t) => {
+	const shell = {
+		role: "bashExecution" as const, command: "cat notes.txt", output: "s".repeat(600), exitCode: 0,
+		cancelled: false, truncated: false, excludeFromContext: true, timestamp: 0,
+	};
+	const { selection, pagingEstimate } = await trimWithStaleUsage(t, [shell]);
+
+	const provider = convertToLlm(selection.messages);
+	const sent = pagingEstimate - estimateTokens(shell as any);
+	assert.equal(estimateContextTokens(provider).tokens, sent, "Pi counts only what reaches the provider");
+	const model = { contextWindow: sent + 8_000 } as any;
+	assert.equal(clampMaxTokensToContext(model, { messages: provider } as any, 16_384), 8_000 - 4_096);
 });
 
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {
