@@ -200,9 +200,11 @@ That usage was measured on the request that produced the reply, so it still coun
 Pi runs it after every `context` handler and sends its output as returned, so it sees system messages and changing usage does not move them.
 `request-usage.ts` sizes each message as Pi sends it, through `convertToLlm`. Excluded `!!` output and images count as zero, because `images.blockImages` can replace images later.
 In the outgoing copy, each kept reply's usage is lowered by how much the messages before it shrank since it was measured. No usage is raised.
-The same pass totals the request. `message_end` records that total against the reply's timestamp, keeping up to 256 records in memory.
-Records survive model, route, tree and compaction resets, because they describe what was sent, not the active model. A timestamp shared by two replies identifies neither.
-Without a record, as after a restart, the saved session is the reference, and the target is the larger of the measured usage less what the request lost and the local estimate.
+The same pass totals the request. `message_end` records that total against the reply's timestamp, for replies whose usage Pi may read.
+It keeps up to 256 records in memory and saves each one as a `context-paging-request-size` custom entry. Pi calls extension `message_end` handlers before it saves the reply, so the entry precedes its reply.
+Session start and tree navigation reload the records from the active branch. Model, route and compaction resets keep them, because they describe what was sent, not the active model.
+A timestamp shared by two replies, in the request or the records, identifies neither. A reply without a record keeps its measured usage, which can leave the cap too small but never too large.
+These are the only session entries paging writes. History projection ignores custom entries.
 The session and the usage tracker keep measured usage. A failure in this step warns and sends measured usage.
 
 ## Read-only session stats

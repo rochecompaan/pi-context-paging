@@ -18,7 +18,7 @@ import { HistoryNavigator } from "./navigator.ts";
 import { registerContextPagingTools, type HistorySnapshot } from "./tools.ts";
 import { contextPagingStats, reportedInputTokens, type InputTokenCount } from "./stats.ts";
 import { modelKey, requestLimits, RouteReports, type RequestLimits } from "./routed-model.ts";
-import { alignUsageWithRequest } from "./request-usage.ts";
+import { alignUsageWithRequest, measuredReply } from "./request-usage.ts";
 
 import {
 	resolveContextPagingSettings,
@@ -69,6 +69,24 @@ function activeResidentTools(pi: ExtensionAPI): ResidentToolDefinition[] {
 
 function persistentSessionMessages(ctx: ExtensionContext): AgentMessage[] {
 	return ctx.sessionManager.buildSessionProjection().messages;
+}
+
+/** Session entry recording the size of the request that produced a reply. */
+const REQUEST_SIZE_ENTRY = "context-paging-request-size";
+type RequestSize = { replyTimestamp: number; tokens: number };
+const MAX_REQUEST_SIZES = 256;
+
+function isRequestSize(data: unknown): data is RequestSize {
+	const value = data as Partial<RequestSize> | undefined;
+	return typeof value?.replyTimestamp === "number" && Number.isFinite(value.replyTimestamp)
+		&& typeof value.tokens === "number" && Number.isFinite(value.tokens) && value.tokens >= 0;
+}
+
+/** Records a size; a timestamp recorded twice identifies neither reply, so it maps to undefined. */
+function recordRequestSize(sizes: Map<number, number | undefined>, { replyTimestamp, tokens }: RequestSize): void {
+	sizes.set(replyTimestamp, sizes.has(replyTimestamp) ? undefined : tokens);
+	// Only recent replies can still anchor Pi's estimate.
+	if (sizes.size > MAX_REQUEST_SIZES) sizes.delete(sizes.keys().next().value!);
 }
 
 type BranchEdits = { invalidating: string[]; omittedFailures: string[] };
@@ -140,8 +158,8 @@ export default function contextPagingExtension(
 	let projectionWatermark: ProjectionWatermark | undefined;
 	let latestInput: InputTokenCount | undefined;
 	let pendingRotation: { trimToTokens?: number } | undefined;
-	// Size of each request paging sent, keyed by the timestamp of the reply it produced. A timestamp
-	// shared by two replies identifies neither, so it maps to undefined.
+	// Size of each request paging sent, keyed by the timestamp of the reply it produced. Saved in the
+	// session and reloaded on restore, so a restart keeps exact sizes.
 	const sentTokensByReply = new Map<number, number | undefined>();
 	let pendingSentTokens: number | undefined;
 	// Set when this request's `context` handler succeeded, so `context_with_system` may align usage.
@@ -190,6 +208,14 @@ export default function contextPagingExtension(
 	const refresh = (ctx: ExtensionContext, restoring = false): HistoryItem[] => {
 		if (restoring) restoredInterruptedEntryIds = new Set();
 		const branch = ctx.sessionManager.getBranch();
+		if (restoring) {
+			sentTokensByReply.clear();
+			for (const entry of branch) {
+				if (entry.type === "custom" && entry.customType === REQUEST_SIZE_ENTRY && isRequestSize(entry.data)) {
+					recordRequestSize(sentTokensByReply, entry.data);
+				}
+			}
+		}
 		const edits = branchEdits(branch);
 		if (edits.invalidating.some((id) => !invalidatingBranchEntries.has(id))) resetPagingState();
 		// The omitted response was never sent, so the cut stands. Pi's usage status estimates
@@ -333,12 +359,13 @@ export default function contextPagingExtension(
 	pi.on("message_end", (event) => {
 		if (event.message.role !== "assistant") return;
 		routeReports.close();
-		if (pendingSentTokens === undefined) return;
-		const timestamp = event.message.timestamp;
-		sentTokensByReply.set(timestamp, sentTokensByReply.has(timestamp) ? undefined : pendingSentTokens);
+		const tokens = pendingSentTokens;
 		pendingSentTokens = undefined;
-		// Only recent replies can still anchor Pi's estimate.
-		if (sentTokensByReply.size > 256) sentTokensByReply.delete(sentTokensByReply.keys().next().value!);
+		// Record only replies whose usage Pi may read.
+		if (tokens === undefined || !measuredReply(event.message)) return;
+		const size = { replyTimestamp: event.message.timestamp, tokens };
+		recordRequestSize(sentTokensByReply, size);
+		pi.appendEntry(REQUEST_SIZE_ENTRY, size);
 	});
 	pi.on("agent_end", () => {
 		routeReports.close();
@@ -457,10 +484,7 @@ export default function contextPagingExtension(
 		if (!alignPending) return;
 		alignPending = false;
 		try {
-			const aligned = alignUsageWithRequest(event.messages, {
-				sentTokens: (timestamp) => sentTokensByReply.get(timestamp),
-				savedMessages: canonicalSessionMessages,
-			});
+			const aligned = alignUsageWithRequest(event.messages, (timestamp) => sentTokensByReply.get(timestamp));
 			pendingSentTokens = aligned.sentTokens;
 			return aligned.messages === event.messages ? undefined : { messages: aligned.messages };
 		} catch (error) {

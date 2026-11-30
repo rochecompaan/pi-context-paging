@@ -3,13 +3,8 @@ import { calculateContextTokens, convertToLlm, estimateTokens } from "@earendil-
 
 type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 
-/** How the next request can learn what was measured with each reply. */
-export type UsageReference = {
-	/** Tokens of the request that produced the reply with this timestamp, as {@link alignUsageWithRequest} counted them. */
-	sentTokens(timestamp: number): number | undefined;
-	/** The saved session, used when no sent size is known, for example after a restart. */
-	savedMessages: readonly AgentMessage[] | undefined;
-};
+/** Tokens of the request that produced the reply with this timestamp, as {@link alignUsageWithRequest} counted them. */
+export type SentTokens = (timestamp: number) => number | undefined;
 
 export type AlignedRequest = {
 	messages: AgentMessage[];
@@ -40,25 +35,9 @@ function providerCost(message: AgentMessage): number {
 }
 
 /** A finished reply whose usage Pi may read. */
-function measuredReply(message: AgentMessage): AssistantMessage | undefined {
+export function measuredReply(message: AgentMessage): AssistantMessage | undefined {
 	if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") return undefined;
 	return message.usage && calculateContextTokens(message.usage) > 0 ? message : undefined;
-}
-
-/**
- * Tokens of the saved messages before each saved reply, keyed by the reply's timestamp. A timestamp
- * shared by two replies does not identify either, so it maps to undefined.
- */
-function savedPrefixTokens(saved: readonly AgentMessage[]): Map<number, number | undefined> {
-	const prefixes = new Map<number, number | undefined>();
-	let tokens = 0;
-	for (const message of saved) {
-		if (message.role === "assistant") {
-			prefixes.set(message.timestamp, prefixes.has(message.timestamp) ? undefined : tokens);
-		}
-		tokens += providerCost(message);
-	}
-	return prefixes;
 }
 
 function replyTimestampCounts(messages: readonly AgentMessage[]): Map<number, number> {
@@ -81,13 +60,10 @@ function replyTimestampCounts(messages: readonly AgentMessage[]): Map<number, nu
  * estimate can only fall. Messages after a reply do not change its value. A reply whose timestamp is
  * not unique keeps its measured usage, because it cannot be matched to its measurement.
  *
- * Without a recorded size, compare with the saved session, and take the larger of two targets: the
- * measured usage less what the request lost against the session, and the local estimate. The first
- * keeps measured usage when messages were only added; the second covers history removed before the
- * restart, which the saved session still holds.
+ * A reply without a recorded size, for example from a session saved before paging recorded sizes,
+ * also keeps its measured usage. That can leave Pi's cap too small, but never too large.
  */
-export function alignUsageWithRequest(messages: AgentMessage[], reference: UsageReference): AlignedRequest {
-	let saved: Map<number, number | undefined> | undefined;
+export function alignUsageWithRequest(messages: AgentMessage[], sentTokens: SentTokens): AlignedRequest {
 	let counts: Map<number, number> | undefined;
 	let aligned: AgentMessage[] | undefined;
 	let prefixTokens = 0;
@@ -97,20 +73,8 @@ export function alignUsageWithRequest(messages: AgentMessage[], reference: Usage
 		if (reply) {
 			counts ??= replyTimestampCounts(messages);
 			const measured = calculateContextTokens(reply.usage);
-			let target: number | undefined;
-			if (counts.get(reply.timestamp) === 1) {
-				const sent = reference.sentTokens(reply.timestamp);
-				if (sent !== undefined) {
-					target = measured - (sent - prefixTokens);
-				} else if (reference.savedMessages) {
-					saved ??= savedPrefixTokens(reference.savedMessages);
-					const savedTokens = saved.get(reply.timestamp);
-					if (savedTokens !== undefined) {
-						target = Math.max(measured - (savedTokens - prefixTokens), prefixTokens + providerCost(reply));
-					}
-				}
-			}
-			const tokens = target === undefined ? measured : Math.max(1, Math.round(target));
+			const sent = counts.get(reply.timestamp) === 1 ? sentTokens(reply.timestamp) : undefined;
+			const tokens = sent === undefined ? measured : Math.max(1, Math.round(measured - (sent - prefixTokens)));
 			if (tokens < measured) {
 				aligned ??= [...messages];
 				aligned[index] = { ...reply, usage: { ...reply.usage, input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens } };
