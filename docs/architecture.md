@@ -196,9 +196,9 @@ Accounting fallback alone does not reset cut state.
 
 Pi caps the reply from the usage saved on one kept assistant reply plus estimates of the messages after it.
 That usage was measured on the request that produced the reply, so it still counts messages that paging or an earlier handler later removed.
-`index.ts` registers a `context_with_system` handler. After a successful `context` selection it aligns usage; otherwise, including while paging is off, it only totals the request so the reply still gets a record.
+`index.ts` registers a `context_with_system` handler. With paging on, the `context` handler has either selected the request or aborted it, so the handler aligns usage. With paging off it aligns against no records, which only totals the request so the reply still gets a record.
 Pi runs it after every `context` handler and sends its output as returned, so it sees system messages and changing usage does not move them.
-`request-usage.ts` sizes each message as Pi sends it, through `convertToLlm`. Excluded `!!` output and images count as zero, because `images.blockImages` can replace images later.
+`request-usage.ts` sizes each message as Pi sends it, through `convertToLlm`. Excluded `!!` output, error and aborted replies (which `transformMessages` drops), images (which `images.blockImages` can replace later) and thinking (which many providers leave out of earlier turns) count as zero.
 System messages are counted once, as the merged head `getCurrentSystemMessage` builds. Most providers always send that form, and Pi switches to it after the first trim, so counting system messages in place would make a replaced section or removed tool look like removed history.
 In the outgoing copy, each kept reply's usage is lowered by how much the messages before it shrank since it was measured. No usage is raised.
 The same pass totals the request. `message_end` records that total against the reply's timestamp, for replies whose usage Pi may read.

@@ -736,6 +736,37 @@ test("sizes recorded while paging was off let a later trim lower usage", async (
 	assert.equal(piEstimate(sent), 1_350 - removed + sentCost(sent.slice(kept + 1)));
 });
 
+test("an aborted reply that providers drop earns no room when paging removes it", async () => {
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	await runPagingCommand(harness, "off");
+	const partial = at({ ...assistant(`PARTIAL ${"a".repeat(24_000)}`, usageOf(0), "aborted") }, 2);
+	const first = [SYSTEM, at(user("FIRST"), 1), partial, at(user("RETRY"), 3)];
+	saveBranch(harness, first);
+	await send(harness, first);
+	const reply = at(assistant("REPLY", usageOf(1_000)), 4);
+	await endReply(harness, reply);
+
+	await runPagingCommand(harness, "on");
+	const sent = await send(harness, [...first, reply, at(user("NEXT_REQUEST"), 5)]);
+	assert.equal(hasMarker(sent, "PARTIAL"), false, "paging leaves out the aborted reply");
+	assert.equal(sent.find((message: any) => marker(message) === "REPLY"), reply, "usage stays measured");
+});
+
+test("thinking from an earlier turn earns no room when it is removed", async () => {
+	const thought = at({
+		role: "assistant" as const, stopReason: "stop", usage: usageOf(100),
+		content: [{ type: "thinking" as const, thinking: "t".repeat(8_000) }, { type: "text" as const, text: "OLD_REPLY" }],
+	}, 2);
+	const first = [SYSTEM, at(user("OLD_REQUEST"), 1), thought, at(user("MID_REQUEST"), 3)];
+	const reply = at(assistant("MID_REPLY", usageOf(1_000)), 4);
+	const next = at(user("NEXT_REQUEST"), 5);
+	// An earlier handler deletes the old turn; only its text was measured.
+	const { sent } = await afterMeasuredReply(first, reply, [SYSTEM, at(user("MID_REQUEST"), 3), reply, next]);
+	const textOnly = { ...thought, content: [thought.content[1]] };
+	const removed = sentCost([first[1]!]) + estimateTokens(textOnly as any);
+	assert.equal(piEstimate(sent), 1_000 - removed + estimateTokens(next as any));
+});
+
 test("request sizes survive a model switch", async () => {
 	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
 	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 2);

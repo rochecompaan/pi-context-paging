@@ -414,7 +414,7 @@ In the next request, it lowers the usage of each kept reply by how much the mess
 Paging does this in a `context_with_system` handler, after all `context` handlers have run, so it sees the whole request, system messages included, and leaves them where they are.
 Extensions can still change which reply Pi reads, so each reply gets its own value.
 System messages count once, merged the way Pi sends them to most providers, so a changed system message does not look like removed history.
-Messages added after a reply change nothing. Messages Pi does not send, such as `!!` shell output, and images, which Pi may replace with a placeholder, count for nothing.
+Messages added after a reply change nothing. Content a provider may leave out counts for nothing: messages Pi does not send, such as `!!` shell output; error and aborted replies, which Pi drops before sending; images, which Pi may replace with a placeholder; and thinking, which many providers leave out of earlier turns.
 A reply that shares its timestamp with another reply keeps its measured usage.
 A reply with no record, for example from a session saved by an older version, keeps its measured usage. The reply limit can then stay too small, but never too large. A session that already stalled before this fix stays stalled, because Pi drops the cut-short replies that would get records. Start a new session in that case.
 Paging never raises the usage, so Pi's estimate can only fall. Only the request changes. The session keeps the measured usage.

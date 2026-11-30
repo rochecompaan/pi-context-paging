@@ -48,20 +48,29 @@ export type AlignedRequest = {
 	sentTokens: number;
 };
 
+/** A request with no records: every reply keeps its measured usage. */
+export const NO_RECORDS: Pick<RequestSizes, "get"> = { get: () => undefined };
+
 /**
- * Tokens a non-system message adds to the provider request. Messages Pi does not send, such as `!!`
- * output, add none. Images also count as none: Pi's `images.blockImages` setting can replace them
- * after this runs, so paging cannot know their cost, and removing an image must never earn the reply
- * more room.
+ * Tokens a non-system message adds to the provider request. Content a provider may leave out counts
+ * as none, so removing it never earns the reply more room:
+ * - messages Pi does not send, such as `!!` output;
+ * - error and aborted replies, which every Pi provider drops before sending;
+ * - images, which Pi's `images.blockImages` setting can replace after this runs;
+ * - thinking, which many providers leave out of earlier turns.
+ * When a provider does send such content, the reply cap only stays smaller than it could be.
  */
 function providerCost(message: AgentMessage): number {
+	if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) return 0;
 	// Pi's extension loader exposes no provider-side estimator. For converted messages,
 	// estimateTokens counts what Pi's reply cap counts.
 	return convertToLlm([message]).reduce((total, provider) => {
-		const withoutImages = (provider.role === "user" || provider.role === "toolResult") && Array.isArray(provider.content)
+		const sent = (provider.role === "user" || provider.role === "toolResult") && Array.isArray(provider.content)
 			? { ...provider, content: provider.content.filter((block) => block.type !== "image") }
-			: provider;
-		return total + estimateTokens(withoutImages);
+			: provider.role === "assistant"
+				? { ...provider, content: provider.content.filter((block) => block.type !== "thinking") }
+				: provider;
+		return total + estimateTokens(sent);
 	}, 0);
 }
 
@@ -90,17 +99,6 @@ function replyTimestampCounts(messages: readonly AgentMessage[]): Map<number, nu
 	return counts;
 }
 
-/** Tokens of the whole request as {@link alignUsageWithRequest} counts them, to record without aligning. */
-export function requestTokens(messages: readonly AgentMessage[]): number {
-	const systems: SystemMessage[] = [];
-	let tokens = 0;
-	for (const message of messages) {
-		if (message.role === "system") systems.push(message);
-		else tokens += providerCost(message);
-	}
-	return tokens + systemCost(systems);
-}
-
 /**
  * Pi sizes the reply from the usage on one kept assistant reply plus estimates of the messages after
  * it. That usage was measured on the request that produced the reply. When paging or an earlier
@@ -120,23 +118,27 @@ export function alignUsageWithRequest(messages: AgentMessage[], sizes: Pick<Requ
 	let counts: Map<number, number> | undefined;
 	let aligned: AgentMessage[] | undefined;
 	const systems: SystemMessage[] = [];
+	// Costed again only after a new system message.
+	let systemTokens: number | undefined = 0;
 	let messageTokens = 0;
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index]!;
 		const reply = measuredReply(message);
 		if (reply) {
 			counts ??= replyTimestampCounts(messages);
-			const measured = calculateContextTokens(reply.usage);
 			const sent = counts.get(reply.timestamp) === 1 ? sizes.get(reply.timestamp) : undefined;
-			const prefixTokens = messageTokens + systemCost(systems);
-			const tokens = sent === undefined ? measured : Math.max(1, Math.round(measured - (sent - prefixTokens)));
+			const measured = calculateContextTokens(reply.usage);
+			systemTokens ??= sent === undefined ? undefined : systemCost(systems);
+			const tokens = sent === undefined ? measured : Math.max(1, Math.round(measured - (sent - messageTokens - systemTokens!)));
 			if (tokens < measured) {
 				aligned ??= [...messages];
 				aligned[index] = { ...reply, usage: { ...reply.usage, input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens } };
 			}
 		}
-		if (message.role === "system") systems.push(message);
-		else messageTokens += providerCost(message);
+		if (message.role === "system") {
+			systems.push(message);
+			systemTokens = undefined;
+		} else messageTokens += providerCost(message);
 	}
-	return { messages: aligned ?? messages, sentTokens: messageTokens + systemCost(systems) };
+	return { messages: aligned ?? messages, sentTokens: messageTokens + (systemTokens ?? systemCost(systems)) };
 }
