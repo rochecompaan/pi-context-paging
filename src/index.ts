@@ -156,7 +156,7 @@ export default function contextPagingExtension(
 		projectionWatermark = undefined;
 		latestInput = undefined;
 		pendingRotation = undefined;
-		sentTokensByReply.clear();
+		// Recorded sizes stay: they describe what was sent with each reply, whichever model or branch is active.
 		pendingSentTokens = undefined;
 		alignPending = false;
 	};

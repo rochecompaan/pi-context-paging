@@ -33,7 +33,7 @@ function providerCost(message: AgentMessage): number {
 		const withoutImages = (provider.role === "user" || provider.role === "toolResult") && Array.isArray(provider.content)
 			? { ...provider, content: provider.content.filter((block) => block.type !== "image") }
 			: provider;
-		return total + estimateTokens(withoutImages as AgentMessage);
+		return total + estimateTokens(withoutImages);
 	}, 0);
 	providerCosts.set(message, cost);
 	return cost;

@@ -7,6 +7,7 @@ import {
 	buildSessionProjection, convertToLlm, estimateTokens,
 	type RegisteredCommand, type SessionBeforeForkEvent, type SessionBeforeSwitchEvent, type SessionBeforeTreeEvent,
 } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { ContextCutState } from "../src/context-cut.ts";
@@ -69,8 +70,6 @@ const isPagingNotice = (message: object) => marker(message).startsWith("[Context
 // Retention checks ignore the generated notice, which may quote evicted conversation.
 const hasMarker = (messages: readonly object[], value: string) => messages.some((message) => !isPagingNotice(message) && marker(message).includes(value));
 const hasNotice = (messages: readonly object[]) => messages.some(isPagingNotice);
-// A paged request rewrites kept assistant usage to its own estimate, so compare selections without it.
-const withoutUsage = (messages: readonly any[]) => messages.map(({ usage: _usage, ...message }) => message);
 const statusTokens = (usage: number, suffix: readonly object[]) =>
 	usage + suffix.reduce((sum, message) => sum + estimateTokens(message as any), 0);
 
@@ -573,14 +572,16 @@ const SYSTEM = Object.freeze({ role: "system" as const, content: "SYSTEM_PROMPT"
 
 /**
  * Runs one request through both hooks as Pi's runner does: `context` sees the request without system
- * messages, and Pi restores them afterwards, keeping only the leading one when the handler returned
- * different message objects. `context_with_system` then sees the full request. Returns the full request.
+ * messages, and Pi restores them afterwards. When the handler returned different message objects, Pi
+ * keeps one combined system message at the head. `context_with_system` then sees the full request.
+ * Returns the full request.
  */
 async function send(harness: ReturnType<typeof createHarness>, full: readonly any[]) {
 	const visible = full.filter((message) => message.role !== "system");
 	const returned = (await emit(harness, "context", { messages: visible }) as any)?.messages ?? visible;
 	const same = returned.length === visible.length && returned.every((message: any, index: number) => message === visible[index]);
-	const restored = same ? [...full] : [full[0], ...returned];
+	const head = getCurrentSystemMessage(full as any);
+	const restored = same ? [...full] : head ? [head, ...returned] : returned;
 	return (await emit(harness, "context_with_system", { messages: restored }) as any)?.messages ?? restored;
 }
 
@@ -700,6 +701,50 @@ test("a reply whose timestamp is not unique keeps its measured usage", async () 
 	// An earlier handler removes only the later turn; nothing before the first reply changed.
 	const sent = await withinBudget([SYSTEM, first, firstReply, second, secondReply, next], [SYSTEM, first, firstReply, next]);
 	assert.equal(sent[2], firstReply);
+});
+
+test("after a trim, a recorded reply is lowered by exactly the history removed since it was measured", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 1_500, trimToTokens: 1_000 } },
+		projectTrusted: false,
+	});
+	const first = [
+		SYSTEM, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2), at(user("MID_REQUEST"), 3),
+	];
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	assert.equal(hasMarker(firstSent, "OLD_REQUEST"), true, "the first request fits the budget");
+	const measured = Object.freeze({ input: 1_300, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 1_350 });
+	const reply = at(assistant("MID_REPLY", measured), 5);
+	await emit(harness, "message_end", { type: "message_end", message: reply });
+	const second = [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)];
+	saveBranch(harness, second);
+	const sent = await send(harness, second);
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	assert.ok(kept > 0, "the measured reply is kept");
+	const removed = sentCost(firstSent) - sentCost(sent.slice(0, kept));
+	assert.ok(removed > 700, `removed ${removed}`);
+	assert.equal(estimateContextTokens(convertToLlm(sent)).tokens, 1_350 - removed + sentCost(sent.slice(kept + 1)));
+});
+
+test("a failure while lowering usage warns and sends measured usage", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 10_000, trimToTokens: 8_000 } },
+		projectTrusted: false,
+	});
+	const reply = at(assistant("REPLY", staleUsage()), 2);
+	const messages = [SYSTEM, at(user("PROMPT"), 1), reply, at(user("NEXT_REQUEST"), 3)];
+	saveBranch(harness, messages);
+	await emit(harness, "context", { messages: messages.slice(1) });
+	// A later handler left a malformed message that paging cannot size.
+	const result = await emit(harness, "context_with_system", { messages: [...messages, { role: "user", content: null, timestamp: 4 }] });
+
+	assert.equal(result, undefined, "Pi sends the request as it was");
+	assert.equal(harness.abortCalls(), 0);
+	assert.ok(harness.notifications.some(({ message, level }) => level === "warning" && message.includes("reply limit")));
 });
 
 /** Sends `first`, returns `reply` for it, then sends `second`; both within budget. */
@@ -1765,7 +1810,7 @@ for (const [stopReason, resetsCut] of [["error", false], ["aborted", false], ["s
 		assert.equal(prepares.mock.calls.at(-1)?.result, undefined);
 		assert.equal(resets.mock.calls.length, resetCount + (resetsCut ? 1 : 0));
 		assert.equal(hasMarker(retry.messages, "RESET_A request"), resetsCut);
-		if (!resetsCut) assert.deepEqual(withoutUsage(retry.messages), withoutUsage(anchored.messages));
+		if (!resetsCut) assert.deepEqual(retry.messages, anchored.messages);
 		assert.equal(harness.abortCalls(), 0);
 	});
 }
@@ -1826,7 +1871,7 @@ test("canceled compaction accounting fallback does not reset the cut", async (t)
 	await emit(harness, "session_before_compact", { reason: "manual" });
 	const fallback = await emit(harness, "context", { messages: structuredClone(incoming) }) as any;
 	assert.equal(prepares.mock.calls.at(-1)?.result, undefined);
-	assert.deepEqual(withoutUsage(fallback.messages), withoutUsage(anchored.messages));
+	assert.deepEqual(fallback.messages, anchored.messages);
 	assert.equal(hasMarker(fallback.messages, "RESET_A request"), false);
 	assert.equal(harness.abortCalls(), 0);
 });
@@ -1925,8 +1970,7 @@ test("records the raw-provenance fallback output and re-establishes accounting s
 	const fallback = await emit(harness, "context", { messages: fixture.input.messages }) as any;
 	assert.equal(hasMarker(fallback.messages, "turn-old-B payload"), true, "fallback cuts toward budget, not target");
 	assert.equal(records.mock.calls.length, before + 1);
-	// The tracker records paging's selection; only the outgoing copy has rewritten usage.
-	assert.deepEqual(withoutUsage(records.mock.calls.at(-1)?.arguments[0] ?? []), withoutUsage(fallback.messages));
+	assert.equal(records.mock.calls.at(-1)?.arguments[0], fallback.messages);
 	assert.deepEqual(records.mock.calls.at(-1)?.arguments[2], [], "unavailable canonical provenance is never invented");
 	assert.equal(commits.mock.calls.at(-1)?.arguments[0], undefined);
 

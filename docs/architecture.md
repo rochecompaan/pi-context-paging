@@ -192,6 +192,19 @@ These values are estimates, not exact provider token counts for the reduced requ
 The final outgoing request is recorded only after successful selection, including stateless provenance-fallback calls.
 Accounting fallback alone does not reset cut state.
 
+## Reply limit after a smaller request
+
+Pi caps the reply from the usage saved on one kept assistant reply plus estimates of the messages after it.
+That usage was measured on the request that produced the reply, so it still counts messages that paging or an earlier handler later removed.
+`index.ts` registers a `context_with_system` handler that runs after a successful `context` selection.
+Pi runs it after every `context` handler and sends its output as returned, so it sees system messages and changing usage does not move them.
+`request-usage.ts` sizes each message as Pi sends it, through `convertToLlm`. Excluded `!!` output and images count as zero, because `images.blockImages` can replace images later.
+In the outgoing copy, each kept reply's usage is lowered by how much the messages before it shrank since it was measured. No usage is raised.
+The same pass totals the request. `message_end` records that total against the reply's timestamp, keeping up to 256 records in memory.
+Records survive model, route, tree and compaction resets, because they describe what was sent, not the active model. A timestamp shared by two replies identifies neither.
+Without a record, as after a restart, the saved session is the reference, and the target is the larger of the measured usage less what the request lost and the local estimate.
+The session and the usage tracker keep measured usage. A failure in this step warns and sends measured usage.
+
 ## Read-only session stats
 
 `stats.ts` reads all raw session entries through `getEntries()`, not the active or paged projection.
