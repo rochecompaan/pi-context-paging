@@ -51,22 +51,12 @@ function stableValue(value: unknown): unknown {
 	return value;
 }
 
-function countSignatures(messages: Iterable<AgentMessage>): Map<string, number> {
-	const counts = new Map<string, number>();
-	for (const message of messages) {
-		const signature = toolCallSignature(message);
-		if (signature !== undefined) counts.set(signature, (counts.get(signature) ?? 0) + 1);
-	}
-	return counts;
-}
-
-/** Saved positions of assistants whose tool-call signature occurs exactly once in the session. */
+/** Position of each assistant tool-call signature that occurs once; -1 marks a repeat and always fails the order check. */
 function uniqueSignaturePositions(messages: readonly AgentMessage[]): Map<string, number> {
-	const counts = countSignatures(messages);
 	const positions = new Map<string, number>();
 	messages.forEach((message, index) => {
 		const signature = toolCallSignature(message);
-		if (signature !== undefined && counts.get(signature) === 1) positions.set(signature, index);
+		if (signature !== undefined) positions.set(signature, positions.has(signature) ? -1 : index);
 	});
 	return positions;
 }
@@ -157,7 +147,7 @@ export class ContextUsageTracker {
 		// or a moved exchange must never become the last saved exchange in place of the newest one.
 		// Results keep exact matching: a recovered result must be costed by its replacement text.
 		const saved = uniqueSignaturePositions(persistentMessages);
-		const outgoing = countSignatures(messages);
+		const outgoing = uniqueSignaturePositions(messages);
 		const nextExact = new Array<number>(messages.length);
 		for (let index = messages.length - 1, next = persistentMessages.length; index >= 0; index--) {
 			nextExact[index] = next;
@@ -170,7 +160,7 @@ export class ContextUsageTracker {
 				return false;
 			}
 			const signature = toolCallSignature(message);
-			const position = signature === undefined || outgoing.get(signature) !== 1 ? undefined : saved.get(signature);
+			const position = signature === undefined || outgoing.get(signature) !== index ? undefined : saved.get(signature);
 			if (position === undefined || position <= previous || position >= nextExact[index]!) return true;
 			previous = position;
 			return false;
