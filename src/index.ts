@@ -18,7 +18,7 @@ import { HistoryNavigator } from "./navigator.ts";
 import { registerContextPagingTools, type HistorySnapshot } from "./tools.ts";
 import { contextPagingStats, reportedInputTokens, type InputTokenCount } from "./stats.ts";
 import { modelKey, requestLimits, RouteReports, type RequestLimits } from "./routed-model.ts";
-import { alignUsageWithRequest } from "./request-usage.ts";
+import { alignUsageAfterRewrite, alignUsageWithRequest } from "./request-usage.ts";
 
 import {
 	resolveContextPagingSettings,
@@ -424,9 +424,10 @@ export default function contextPagingExtension(
 				ctx.ui.notify(outcome.message, outcome.level);
 			}
 			latestInput = { tokens: selection.estimatedTokens, estimated: true };
-			// Pi caps the reply from kept assistant usage, which still counts history a trim removed.
+			// Pi caps the reply from kept assistant usage, which still counts history that a trim or an
+			// earlier handler's rewrite removed.
 			return { messages: selection.mode === "within-budget"
-				? selection.messages
+				? alignUsageAfterRewrite(selection.messages, selection.estimatedTokens, outgoingOnly?.some(Boolean) ?? false)
 				: alignUsageWithRequest(selection.messages, selection.estimatedTokens) };
 		} catch (error) {
 			ctx.abort();

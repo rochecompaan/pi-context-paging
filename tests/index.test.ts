@@ -611,6 +611,48 @@ test("after a trim, output left out of the provider request takes no room from t
 	assert.equal(clampMaxTokensToContext(model, { messages: provider } as any, 16_384), 8_000 - 4_096);
 });
 
+async function withinBudget(t: any, saved: readonly object[], outgoing: readonly object[]) {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 10_000, trimToTokens: 8_000 } },
+		projectTrusted: false,
+	});
+	const records = t.mock.method(ContextUsageTracker.prototype, "recordSelection");
+	harness.setBranch(saved.map((message, index) => entry(`entry-${index}`, message)));
+	const selection = await emit(harness, "context", { messages: outgoing }) as any;
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasNotice(selection.messages), false, "paging does not trim");
+	const [recorded, residentTokens] = records.mock.calls.at(-1)!.arguments as [any[], number];
+	const pagingEstimate = residentTokens + recorded.reduce((total, message) => total + estimateTokens(message), 0);
+	return { selection, pagingEstimate };
+}
+
+test("without a trim, usage follows a request that an earlier handler shrank", async (t) => {
+	// An earlier handler stubs a long skill prompt in the request only; the reply was measured with it.
+	const prompt = user(`SKILL_PROMPT ${"k".repeat(8_000)}`);
+	const reply = assistant("SKILL_REPLY", staleUsage());
+	const next = user("NEXT_REQUEST");
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const { selection, pagingEstimate } = await withinBudget(t, [prompt, reply, next], [stub, reply, next]);
+
+	assert.equal(estimateContextTokens(convertToLlm(selection.messages)).tokens, pagingEstimate);
+	assert.ok(pagingEstimate < staleUsage().totalTokens, "the stubbed request is smaller than measured");
+	assert.deepEqual(reply.usage, staleUsage(), "the saved message keeps its measured usage");
+});
+
+test("without a trim, usage stays measured unless a rewrite lowers it", async (t) => {
+	const prompt = user("PROMPT");
+	const reply = assistant("REPLY", staleUsage());
+	const next = user("NEXT_REQUEST");
+	const unchanged = await withinBudget(t, [prompt, reply, next], [prompt, reply, next]);
+	assert.equal(unchanged.selection.messages[1], reply, "a request that matches the session keeps measured usage");
+
+	const lowUsage = Object.freeze({ input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10 });
+	const lowReply = assistant("REPLY", lowUsage);
+	const injected = user(`INJECTED ${"i".repeat(2_000)}`);
+	const raised = await withinBudget(t, [prompt, lowReply, next], [prompt, injected, lowReply, next]);
+	assert.equal(raised.selection.messages[2], lowReply, "paging never raises the usage Pi reads");
+});
+
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {
 	const harness = createHarness({
 		globalSettings: { contextPaging: { enabled: true, tokenBudget: 400 } },

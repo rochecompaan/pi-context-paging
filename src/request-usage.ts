@@ -37,3 +37,22 @@ export function alignUsageWithRequest(messages: readonly AgentMessage[], request
 	}
 	return aligned;
 }
+
+/**
+ * A request that paging did not trim can still be smaller than Pi's measured usage says, when an
+ * earlier `context` handler shrank saved messages. Align it only then: the request differs from the
+ * saved session, and the alignment lowers the usage Pi reads. Pi adds the same estimates after that
+ * reply either way, so lowering it lowers Pi's estimate. Otherwise return the messages unchanged.
+ */
+export function alignUsageAfterRewrite(
+	messages: AgentMessage[], requestTokens: number, rewritten: boolean,
+): AgentMessage[] {
+	if (!rewritten) return messages;
+	let newest = messages.length - 1;
+	while (newest >= 0 && !hasMeasuredUsage(messages[newest]!)) newest--;
+	if (newest < 0) return messages;
+	const aligned = alignUsageWithRequest(messages, requestTokens);
+	const before = calculateContextTokens((messages[newest] as AssistantMessage).usage);
+	const after = calculateContextTokens((aligned[newest] as AssistantMessage).usage);
+	return after < before ? aligned : messages;
+}

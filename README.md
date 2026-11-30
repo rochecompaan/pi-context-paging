@@ -407,7 +407,10 @@ Duplicate, mismatched, and other orphan results still raise errors.
 
 Pi sets the reply limit from the token usage saved on the newest assistant message in the request.
 After paging removes history, that usage still counts the removed messages, and Pi would leave too little room for the reply.
+An earlier extension that shrinks saved messages in its `context` handler causes the same problem.
 So in a paged request, paging sets the usage on each kept assistant message to match its estimate of the trimmed request.
+In a request within the budget, paging does this only when a message differs from the saved session and the change lowers the usage Pi reads.
+Paging leaves out messages that Pi does not send, such as `!!` shell output.
 Only the request changes. The session keeps the measured usage.
 
 **The cut point.** A request within the budget needs no cut and no notice.
