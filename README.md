@@ -399,8 +399,8 @@ Another extension's `context` handler can rewrite a saved assistant message befo
 For example, pi-tool-display saves a label in thinking text and removes it before each model call.
 Paging still treats such a message as saved, and keeps it with its tool results, when its timestamp and complete list of tool-call IDs match exactly one saved assistant message.
 No other message sent to the model may have the same timestamp and tool-call IDs.
-The message must also keep its saved order relative to the other saved messages.
-A rewrite that changes the timestamp or the tool-call IDs, or moves the message, is not recognized.
+The message must also keep its saved order relative to the messages that paging matches exactly.
+A rewrite that changes the timestamp or the tool-call IDs, or moves the message out of that order, is not recognized.
 Paging estimates the token cost of a rewritten message locally instead of using its measured cost.
 
 Duplicate, mismatched, and other orphan results still raise errors.
