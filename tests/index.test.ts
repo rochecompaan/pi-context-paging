@@ -264,6 +264,7 @@ test("registers only paging lifecycle handlers", () => {
 	assert.deepEqual([...harness.handlers.keys()].sort(), [
 		"agent_end",
 		"context",
+		"context_with_system",
 		"message_end",
 		"model_select",
 		"session_before_compact",
@@ -568,6 +569,23 @@ test("replaying a cut after turn completion keeps a rewritten call and its repla
 
 // The reply was measured while the old request was still in context, so its usage counts it.
 const staleUsage = () => Object.freeze({ input: 1_100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 1_150 });
+const SYSTEM = Object.freeze({ role: "system" as const, content: "SYSTEM_PROMPT", timestamp: 0 });
+
+/**
+ * Runs one request through both hooks as Pi's runner does: `context` sees the request without system
+ * messages, and Pi restores them afterwards, keeping only the leading one when the handler returned
+ * different message objects. `context_with_system` then sees the full request. Returns the full request.
+ */
+async function send(harness: ReturnType<typeof createHarness>, full: readonly any[]) {
+	const visible = full.filter((message) => message.role !== "system");
+	const returned = (await emit(harness, "context", { messages: visible }) as any)?.messages ?? visible;
+	const same = returned.length === visible.length && returned.every((message: any, index: number) => message === visible[index]);
+	const restored = same ? [...full] : [full[0], ...returned];
+	return (await emit(harness, "context_with_system", { messages: restored }) as any)?.messages ?? restored;
+}
+
+const saveBranch = (harness: ReturnType<typeof createHarness>, messages: readonly object[]) =>
+	harness.setBranch(messages.map((message, index) => entry(`entry-${index}`, message)));
 
 async function trimWithStaleUsage(t: any, beforeReply: readonly object[] = []) {
 	const harness = createHarness({
@@ -577,27 +595,27 @@ async function trimWithStaleUsage(t: any, beforeReply: readonly object[] = []) {
 	const records = t.mock.method(ContextUsageTracker.prototype, "recordSelection");
 	const midReply = at(assistant("MID_REPLY", staleUsage()), 5);
 	const messages = [
-		at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2),
+		SYSTEM, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2),
 		at(user("MID_REQUEST"), 3), ...beforeReply, midReply, at(user(`NEW_REQUEST ${"n".repeat(1_200)}`), 6),
 	];
-	harness.setBranch(messages.map((message, index) => entry(`entry-${index}`, message)));
-	const selection = await emit(harness, "context", { messages }) as any;
+	saveBranch(harness, messages);
+	const sent = await send(harness, messages);
 	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
-	assert.equal(hasMarker(selection.messages, "OLD_REQUEST"), false, "paging trims the old request");
-	assert.equal(hasMarker(selection.messages, "MID_REPLY"), true);
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	assert.ok(kept > 0);
 	const recorded = records.mock.calls.at(-1)!.arguments[0] as any[];
-	const kept = selection.messages.indexOf(selection.messages.find((message: any) => marker(message) === "MID_REPLY"));
 	// After a restart paging has no recorded size, so it compares with the saved session.
-	const removed = sentCost(messages.slice(0, messages.indexOf(midReply))) - sentCost(selection.messages.slice(0, kept));
-	return { selection, midReply, recorded, removed, trailing: sentCost(selection.messages.slice(kept + 1)) };
+	const removed = sentCost(messages.slice(0, messages.indexOf(midReply))) - sentCost(sent.slice(0, kept));
+	return { sent, midReply, recorded, removed, trailing: sentCost(sent.slice(kept + 1)) };
 }
 
 test("after a trim, the usage Pi reads from kept assistant messages describes the trimmed request", async (t) => {
-	const { selection, midReply, recorded, removed, trailing } = await trimWithStaleUsage(t);
+	const { sent, midReply, recorded, removed, trailing } = await trimWithStaleUsage(t);
 
 	// Pi caps the reply from this estimate: the measured usage less the trimmed history.
 	assert.ok(removed > 500, `removed ${removed}`);
-	assert.equal(estimateContextTokens(convertToLlm(selection.messages)).tokens, staleUsage().totalTokens - removed + trailing);
+	assert.equal(estimateContextTokens(convertToLlm(sent)).tokens, staleUsage().totalTokens - removed + trailing);
 	assert.deepEqual(midReply.usage, staleUsage(), "the saved message keeps its measured usage");
 	const tracked = recorded.find((message) => marker(message) === "MID_REPLY");
 	assert.deepEqual(tracked.usage, staleUsage(), "the usage tracker records the measured usage");
@@ -608,8 +626,8 @@ test("after a trim, output left out of the provider request takes no room from t
 		role: "bashExecution" as const, command: "cat notes.txt", output: "s".repeat(600), exitCode: 0,
 		cancelled: false, truncated: false, excludeFromContext: true, timestamp: 4,
 	};
-	const withShell = convertToLlm((await trimWithStaleUsage(t, [shell])).selection.messages);
-	const without = convertToLlm((await trimWithStaleUsage(t)).selection.messages);
+	const withShell = convertToLlm((await trimWithStaleUsage(t, [shell])).sent);
+	const without = convertToLlm((await trimWithStaleUsage(t)).sent);
 
 	const sent = estimateContextTokens(without).tokens;
 	assert.equal(estimateContextTokens(withShell).tokens, sent, "Pi counts only what reaches the provider");
@@ -617,46 +635,71 @@ test("after a trim, output left out of the provider request takes no room from t
 	assert.equal(clampMaxTokensToContext(model, { messages: withShell } as any, 16_384), 8_000 - 4_096);
 });
 
-async function withinBudget(t: any, saved: readonly object[], outgoing: readonly object[]) {
+/** Sends `outgoing` once against the saved session `saved`, as after a restart; within budget. */
+async function withinBudget(saved: readonly object[], outgoing: readonly object[]) {
 	const harness = createHarness({
 		globalSettings: { contextPaging: { enabled: true, tokenBudget: 10_000, trimToTokens: 8_000 } },
 		projectTrusted: false,
 	});
-	const records = t.mock.method(ContextUsageTracker.prototype, "recordSelection");
-	harness.setBranch(saved.map((message, index) => entry(`entry-${index}`, message)));
-	const selection = await emit(harness, "context", { messages: outgoing }) as any;
+	saveBranch(harness, saved);
+	const sent = await send(harness, outgoing);
 	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
-	assert.equal(hasNotice(selection.messages), false, "paging does not trim");
-	const [recorded, residentTokens] = records.mock.calls.at(-1)!.arguments as [any[], number];
-	const pagingEstimate = residentTokens + recorded.reduce((total, message) => total + estimateTokens(message), 0);
-	return { selection, pagingEstimate };
+	assert.equal(hasNotice(sent), false, "paging does not trim");
+	return sent;
 }
 
-test("without a trim, usage follows a request that an earlier handler shrank", async (t) => {
+test("without a trim, usage follows a request that an earlier handler shrank", async () => {
 	// An earlier handler stubs a long skill prompt in the request only; the reply was measured with it.
 	const prompt = user(`SKILL_PROMPT ${"k".repeat(8_000)}`);
 	const reply = assistant("SKILL_REPLY", staleUsage());
 	const next = user("NEXT_REQUEST");
 	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
-	const { selection, pagingEstimate } = await withinBudget(t, [prompt, reply, next], [stub, reply, next]);
+	const sent = await withinBudget([SYSTEM, prompt, reply, next], [SYSTEM, stub, reply, next]);
 
-	assert.equal(estimateContextTokens(convertToLlm(selection.messages)).tokens, pagingEstimate);
-	assert.ok(pagingEstimate < staleUsage().totalTokens, "the stubbed request is smaller than measured");
+	const local = sentCost([SYSTEM, stub, reply, next]);
+	assert.equal(estimateContextTokens(convertToLlm(sent)).tokens, local);
+	assert.ok(local < staleUsage().totalTokens, "the stubbed request is smaller than measured");
 	assert.deepEqual(reply.usage, staleUsage(), "the saved message keeps its measured usage");
 });
 
-test("without a trim, usage stays measured unless a rewrite lowers it", async (t) => {
+test("without a trim, usage stays measured unless a rewrite lowers it", async () => {
 	const prompt = user("PROMPT");
 	const reply = assistant("REPLY", staleUsage());
 	const next = user("NEXT_REQUEST");
-	const unchanged = await withinBudget(t, [prompt, reply, next], [prompt, reply, next]);
-	assert.equal(unchanged.selection.messages[1], reply, "a request that matches the session keeps measured usage");
+	// The saved session holds system messages that the `context` event leaves out; they were sent too.
+	const bigSystem = { ...SYSTEM, content: `SYSTEM_PROMPT ${"y".repeat(2_000)}` };
+	const unchanged = await withinBudget([bigSystem, prompt, reply, next], [bigSystem, prompt, reply, next]);
+	assert.equal(unchanged[2], reply, "a request that matches the session keeps measured usage");
 
 	const lowUsage = Object.freeze({ input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10 });
 	const lowReply = assistant("REPLY", lowUsage);
 	const injected = user(`INJECTED ${"i".repeat(2_000)}`);
-	const raised = await withinBudget(t, [prompt, lowReply, next], [prompt, injected, lowReply, next]);
-	assert.equal(raised.selection.messages[2], lowReply, "paging never raises the usage Pi reads");
+	const raised = await withinBudget([SYSTEM, prompt, lowReply, next], [SYSTEM, prompt, injected, lowReply, next]);
+	assert.equal(raised[3], lowReply, "paging never raises the usage Pi reads");
+});
+
+test("lowering usage keeps system messages where they were", async () => {
+	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
+	const update = at({ role: "system" as const, content: "SYSTEM_UPDATE", timestamp: 0 }, 2);
+	const reply = at(assistant("SKILL_REPLY", staleUsage()), 3);
+	const next = at(user("NEXT_REQUEST"), 4);
+	// An earlier handler stubs the prompt in place, so the `context` event keeps its message objects.
+	const stub = { ...prompt, content: "SKILL_PROMPT [stubbed]" };
+	const sent = await withinBudget([SYSTEM, prompt, update, reply, next], [SYSTEM, stub, update, reply, next]);
+
+	assert.deepEqual(sent.map((message: any) => message.role), ["system", "user", "system", "assistant", "user"]);
+	assert.ok(sent[3].usage.totalTokens < staleUsage().totalTokens, "the reply's usage is lowered");
+});
+
+test("a reply whose timestamp is not unique keeps its measured usage", async () => {
+	const first = at(user("FIRST"), 1);
+	const firstReply = at(assistant("FIRST_REPLY", staleUsage()), 5);
+	const second = at(user(`SECOND ${"s".repeat(4_000)}`), 6);
+	const secondReply = at(assistant("SECOND_REPLY", staleUsage()), 5);
+	const next = at(user("NEXT_REQUEST"), 7);
+	// An earlier handler removes only the later turn; nothing before the first reply changed.
+	const sent = await withinBudget([SYSTEM, first, firstReply, second, secondReply, next], [SYSTEM, first, firstReply, next]);
+	assert.equal(sent[2], firstReply);
 });
 
 /** Sends `first`, returns `reply` for it, then sends `second`; both within budget. */
@@ -665,14 +708,14 @@ async function afterMeasuredReply(first: readonly object[], reply: any, second: 
 		globalSettings: { contextPaging: { enabled: true, tokenBudget: 50_000, trimToTokens: 40_000 } },
 		projectTrusted: false,
 	});
-	harness.setBranch(first.map((message, index) => entry(`entry-${index}`, message)));
-	await emit(harness, "context", { messages: first });
+	saveBranch(harness, first);
+	await send(harness, first);
 	await emit(harness, "message_end", { type: "message_end", message: reply });
-	harness.setBranch([...first, reply].map((message, index) => entry(`entry-${index}`, message)));
-	const selection = await emit(harness, "context", { messages: second }) as any;
+	saveBranch(harness, [...first, reply]);
+	const sent = await send(harness, second);
 	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
-	assert.equal(hasNotice(selection.messages), false, "paging does not trim");
-	return selection.messages as any[];
+	assert.equal(hasNotice(sent), false, "paging does not trim");
+	return sent as any[];
 }
 
 test("measured usage is lowered by exactly what an earlier handler removed before the reply", async () => {
@@ -686,10 +729,10 @@ test("measured usage is lowered by exactly what an earlier handler removed befor
 	const measured = Object.freeze({ input: 5_000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 5_050 });
 	const reply = at(assistant("MID_REPLY", measured), 5);
 	const next = at(user("NEXT_REQUEST"), 6);
-	const first = [oldRequest, oldReply, shell, request];
+	const first = [SYSTEM, oldRequest, oldReply, shell, request];
 
 	// An earlier handler deletes the old turn: the rest is an exact subsequence of the saved session.
-	const deleted = await afterMeasuredReply(first, reply, [shell, request, reply, next]);
+	const deleted = await afterMeasuredReply(first, reply, [SYSTEM, shell, request, reply, next]);
 	const removed = estimateTokens(oldRequest as any) + estimateTokens(oldReply as any);
 	// The `!!` output was left out of the measured request too, so it must not be subtracted again.
 	assert.equal(estimateContextTokens(convertToLlm(deleted)).tokens, 5_050 - removed + estimateTokens(next as any));
@@ -698,7 +741,7 @@ test("measured usage is lowered by exactly what an earlier handler removed befor
 	// Messages added after the reply leave the measured prefix, and so its usage, alone.
 	const added = at(user(`ADDED_AFTER ${"a".repeat(400)}`), 6);
 	const appended = await afterMeasuredReply(first, reply, [...first, reply, added, next]);
-	assert.equal(appended[4], reply, "usage stays measured when only later messages change");
+	assert.equal(appended[5], reply, "usage stays measured when only later messages change");
 });
 
 test("measured usage follows a tool call that an earlier handler shortened", async () => {
@@ -714,13 +757,26 @@ test("measured usage follows a tool call that an earlier handler shortened", asy
 	const next = at(user("NEXT_REQUEST"), 5);
 	const shortened = { ...call, content: [{ ...call.content[0], arguments: { path: "x" } }] };
 
-	const sent = await afterMeasuredReply([request, call, output], reply, [request, shortened, output, reply, next]);
+	const sent = await afterMeasuredReply([SYSTEM, request, call, output], reply, [SYSTEM, request, shortened, output, reply, next]);
 	const shrunk = estimateTokens(call as any) - estimateTokens(shortened as any);
 	assert.ok(shrunk > 900);
 	assert.equal(estimateContextTokens(convertToLlm(sent)).tokens, 3_050 - shrunk + estimateTokens(next as any));
 });
 
-test("paging never raises the usage of any reply, whichever one Pi reads", async (t) => {
+test("removing images that Pi may never have sent earns the reply no room", async () => {
+	const image = { type: "image" as const, data: "i".repeat(8_000), mimeType: "image/png" };
+	const request = at({ role: "user" as const, content: [{ type: "text" as const, text: "LOOK" }, ...Array(8).fill(image)], timestamp: 1 }, 1);
+	const measured = Object.freeze({ input: 20_000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 20_050 });
+	const reply = at(assistant("REPLY", measured), 2);
+	const next = at(user("NEXT_REQUEST"), 3);
+	// With `images.blockImages`, Pi sends this same placeholder in place of the images.
+	const blocked = { ...request, content: [{ type: "text" as const, text: "LOOK" }, { type: "text" as const, text: "Image reading is disabled." }] };
+
+	const sent = await afterMeasuredReply([SYSTEM, request], reply, [SYSTEM, blocked, reply, next]);
+	assert.equal(sent[2], reply);
+});
+
+test("paging never raises the usage of any reply, whichever one Pi reads", async () => {
 	// A stub newer than the last reply makes Pi read the earlier reply instead.
 	const prompt = at(user(`PROMPT ${"p".repeat(8_000)}`), 1);
 	const early = at(assistant("EARLY_REPLY", staleUsage()), 2);
@@ -728,23 +784,24 @@ test("paging never raises the usage of any reply, whichever one Pi reads", async
 	const late = at(assistant("LATE_REPLY", { input: 50_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 50_000 }), 3);
 	const next = at(user("NEXT_REQUEST"), 4);
 	const savedPrompt = at(user(`SAVED ${"q".repeat(8_000)}`), 10);
-	const { selection } = await withinBudget(t, [prompt, early, savedPrompt, late, next], [prompt, early, stub, late, next]);
+	const outgoing = [SYSTEM, prompt, early, stub, late, next];
+	const sent = await withinBudget([SYSTEM, prompt, early, savedPrompt, late, next], outgoing);
 
-	const before = estimateContextTokens(convertToLlm([prompt, early, stub, late, next] as any)).tokens;
-	assert.ok(estimateContextTokens(convertToLlm(selection.messages)).tokens <= before, "paging never raises Pi's estimate");
-	assert.equal(selection.messages[1], early, "the reply Pi reads keeps its measured usage when nothing before it changed");
-	assert.ok(selection.messages[3].usage.totalTokens <= 50_000);
+	const before = estimateContextTokens(convertToLlm(outgoing as any)).tokens;
+	assert.ok(estimateContextTokens(convertToLlm(sent)).tokens <= before, "paging never raises Pi's estimate");
+	assert.equal(sent[2], early, "the reply Pi reads keeps its measured usage when nothing before it changed");
+	assert.ok(sent[4].usage.totalTokens <= 50_000);
 });
 
-test("a skipped reply without usage does not abort the request", async (t) => {
+test("a skipped reply without usage does not abort the request", async () => {
 	const prompt = at(user("PROMPT"), 100);
 	const imported = { ...at(assistant("IMPORTED"), 50), usage: null };
 	const reply = at(assistant("REPLY", staleUsage()), 200);
 	const next = at(user("NEXT_REQUEST"), 300);
 	const stub = at(user("STUB"), 150);
 	const savedPrompt = at(user(`SAVED ${"q".repeat(8_000)}`), 150);
-	const { selection } = await withinBudget(t, [prompt, imported, savedPrompt, reply, next], [prompt, imported, stub, reply, next]);
-	assert.ok(estimateContextTokens(convertToLlm(selection.messages)).tokens < staleUsage().totalTokens);
+	const sent = await withinBudget([SYSTEM, prompt, imported, savedPrompt, reply, next], [SYSTEM, prompt, imported, stub, reply, next]);
+	assert.ok(estimateContextTokens(convertToLlm(sent)).tokens < staleUsage().totalTokens);
 });
 
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {

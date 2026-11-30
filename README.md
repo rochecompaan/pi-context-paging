@@ -410,8 +410,10 @@ That usage was measured on the request that produced the reply.
 When paging or an earlier extension's `context` handler later removes or shortens messages before that reply, the usage still counts them, and Pi would leave too little room for the reply.
 So paging remembers the size of each request it sends.
 In the next request, it lowers the usage of each kept reply by how much the messages before that reply have shrunk.
-Extensions that run after paging can still change which reply Pi reads, so each reply gets its own value.
-Messages added after a reply change nothing, and messages Pi does not send, such as `!!` shell output, count for nothing.
+Paging does this in a `context_with_system` handler, after all `context` handlers have run, so it sees the whole request, system messages included, and leaves them where they are.
+Extensions can still change which reply Pi reads, so each reply gets its own value.
+Messages added after a reply change nothing. Messages Pi does not send, such as `!!` shell output, and images, which Pi may replace with a placeholder, count for nothing.
+A reply that shares its timestamp with another reply keeps its measured usage.
 After a restart, paging has no recorded size. It compares the request with the saved session instead, and takes the larger of two values: the measured usage less what the request lost against the session, or its local estimate.
 Paging never raises the usage, so Pi's estimate can only fall. Only the request changes. The session keeps the measured usage.
 

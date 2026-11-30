@@ -18,7 +18,7 @@ import { HistoryNavigator } from "./navigator.ts";
 import { registerContextPagingTools, type HistorySnapshot } from "./tools.ts";
 import { contextPagingStats, reportedInputTokens, type InputTokenCount } from "./stats.ts";
 import { modelKey, requestLimits, RouteReports, type RequestLimits } from "./routed-model.ts";
-import { alignUsageWithRequest, providerRequestTokens } from "./request-usage.ts";
+import { alignUsageWithRequest } from "./request-usage.ts";
 
 import {
 	resolveContextPagingSettings,
@@ -140,9 +140,12 @@ export default function contextPagingExtension(
 	let projectionWatermark: ProjectionWatermark | undefined;
 	let latestInput: InputTokenCount | undefined;
 	let pendingRotation: { trimToTokens?: number } | undefined;
-	// Size of each request paging sent, keyed by the timestamp of the reply it produced.
-	const sentTokensByReply = new Map<number, number>();
+	// Size of each request paging sent, keyed by the timestamp of the reply it produced. A timestamp
+	// shared by two replies identifies neither, so it maps to undefined.
+	const sentTokensByReply = new Map<number, number | undefined>();
 	let pendingSentTokens: number | undefined;
+	// Set when this request's `context` handler succeeded, so `context_with_system` may align usage.
+	let alignPending = false;
 	const routeReports = new RouteReports(pi);
 	let limitsKey: string | undefined;
 	const warnedSettingPairs = new Set<string>();
@@ -155,6 +158,7 @@ export default function contextPagingExtension(
 		pendingRotation = undefined;
 		sentTokensByReply.clear();
 		pendingSentTokens = undefined;
+		alignPending = false;
 	};
 	const warnAboutTrimTarget = (ctx: ExtensionContext) => {
 		const { tokenBudget, trimToTokens, trimToTokensExplicit } = modelSettings();
@@ -330,7 +334,8 @@ export default function contextPagingExtension(
 		if (event.message.role !== "assistant") return;
 		routeReports.close();
 		if (pendingSentTokens === undefined) return;
-		sentTokensByReply.set(event.message.timestamp, pendingSentTokens);
+		const timestamp = event.message.timestamp;
+		sentTokensByReply.set(timestamp, sentTokensByReply.has(timestamp) ? undefined : pendingSentTokens);
 		pendingSentTokens = undefined;
 		// Only recent replies can still anchor Pi's estimate.
 		if (sentTokensByReply.size > 256) sentTokensByReply.delete(sentTokensByReply.keys().next().value!);
@@ -365,6 +370,8 @@ export default function contextPagingExtension(
 	pi.on("context", (event, ctx) => {
 		// Take the report even when disabled, so it cannot apply to a later request.
 		const routeReport = routeReports.take(modelKey(ctx.model));
+		alignPending = false;
+		pendingSentTokens = undefined;
 		if (!isEnabled()) return;
 		warnAboutTrimTarget(ctx);
 
@@ -425,14 +432,6 @@ export default function contextPagingExtension(
 				outgoingOnly,
 				rawHistoryItems,
 			});
-			// Pi caps the reply from kept assistant usage, which can still count messages that paging or an
-			// earlier handler removed. Build the outgoing copy before any state changes, so a failure here
-			// aborts without recording a selection that was never sent.
-			const outgoing = alignUsageWithRequest(selection.messages, residentTokens, {
-				sentTokens: (reply) => sentTokensByReply.get(reply.timestamp),
-				savedMessages: canonicalSessionMessages,
-			});
-			const sentTokens = providerRequestTokens(selection.messages, residentTokens);
 			// Unknown canonical provenance is an empty trusted subset, never the outgoing request.
 			usageTracker.recordSelection(selection.messages, residentTokens, canonicalSessionMessages ?? []);
 			cutState.commit(selection.cutState);
@@ -443,12 +442,32 @@ export default function contextPagingExtension(
 				ctx.ui.notify(outcome.message, outcome.level);
 			}
 			latestInput = { tokens: selection.estimatedTokens, estimated: true };
-			pendingSentTokens = sentTokens;
-			return { messages: outgoing };
+			alignPending = true;
+			return { messages: selection.messages };
 		} catch (error) {
 			ctx.abort();
 			ctx.ui.notify(`Context paging aborted this provider call: ${errorMessage(error)}`, "error");
 			return { messages: event.messages };
+		}
+	});
+	// Pi caps the reply from kept assistant usage, which can still count messages that paging or an
+	// earlier handler removed. This runs after every `context` handler and sees the system messages,
+	// and Pi sends its output as returned, so lowering usage cannot move system messages.
+	pi.on("context_with_system", (event, ctx) => {
+		if (!alignPending) return;
+		alignPending = false;
+		try {
+			const aligned = alignUsageWithRequest(event.messages, {
+				sentTokens: (timestamp) => sentTokensByReply.get(timestamp),
+				savedMessages: canonicalSessionMessages,
+			});
+			pendingSentTokens = aligned.sentTokens;
+			return aligned.messages === event.messages ? undefined : { messages: aligned.messages };
+		} catch (error) {
+			// The request is still valid with measured usage; only the reply room stays as Pi sets it.
+			pendingSentTokens = undefined;
+			ctx.ui.notify(`Context paging could not adjust the reply limit: ${errorMessage(error)}`, "warning");
+			return undefined;
 		}
 	});
 	pi.on("session_before_compact", async (event) => {
