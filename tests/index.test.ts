@@ -690,6 +690,52 @@ test("request sizes are saved in the session, so a restart sends what a live ses
 	assert.equal(piEstimate(again), 900 - shrunk + sentCost(again.slice(kept + 1)));
 });
 
+test("a system change before the reply is not mistaken for removed history", async () => {
+	// Pi sends system messages merged into one head, so the replaced section text was never measured.
+	const system = { ...SYSTEM, sections: { project_context: `CONTEXT ${"p".repeat(8_000)}` } };
+	const patch = { role: "system" as const, content: "", sections: { project_context: "CONTEXT short" }, timestamp: 3 };
+	const first = [
+		system, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2), patch, at(user("MID_REQUEST"), 4),
+	];
+	const merged = (messages: readonly any[]) => {
+		const head = getCurrentSystemMessage(messages as any);
+		return (head ? estimateTokens(head as any) : 0) + sentCost(messages.filter((message) => message.role !== "system"));
+	};
+	const harness = createHarness(pagingSettings(TRIM_BUDGET[0]!, TRIM_BUDGET[1]!));
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	assert.equal(firstSent.filter((message: any) => message.role === "system").length, 2, "the first request keeps system messages in place");
+	const reply = at(assistant("MID_REPLY", usageOf(merged(firstSent))), 5);
+	await endReply(harness, reply);
+	const sent = await send(harness, [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)]);
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	assert.equal(sent[kept].usage.totalTokens, merged(sent.slice(0, kept)), "usage matches the merged prefix that is sent");
+});
+
+test("sizes recorded while paging was off let a later trim lower usage", async () => {
+	const harness = createHarness(pagingSettings(TRIM_BUDGET[0]!, TRIM_BUDGET[1]!));
+	await runPagingCommand(harness, "off");
+	const first = [
+		SYSTEM, at(user(`OLD_REQUEST ${"x".repeat(4_000)}`), 1), at(assistant("OLD_REPLY"), 2), at(user("MID_REQUEST"), 3),
+	];
+	saveBranch(harness, first);
+	const firstSent = await send(harness, first);
+	assert.deepEqual(firstSent, first, "paging off leaves the request unchanged");
+	const reply = at(assistant("MID_REPLY", usageOf(1_350)), 5);
+	await endReply(harness, reply);
+	assert.equal(harness.branch().filter((item: any) => item.type === "custom").length, 1, "the size is saved while paging is off");
+
+	await runPagingCommand(harness, "on");
+	const sent = await send(harness, [...first, reply, at(user(`NEW_REQUEST ${"n".repeat(2_000)}`), 6)]);
+	assert.equal(hasMarker(sent, "OLD_REQUEST"), false, "paging trims the old request");
+	const kept = sent.findIndex((message: any) => marker(message) === "MID_REPLY");
+	const removed = sentCost(firstSent) - sentCost(sent.slice(0, kept));
+	assert.ok(removed > 700, `removed ${removed}`);
+	assert.equal(piEstimate(sent), 1_350 - removed + sentCost(sent.slice(kept + 1)));
+});
+
 test("request sizes survive a model switch", async () => {
 	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
 	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 2);

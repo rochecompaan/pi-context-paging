@@ -1,10 +1,46 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { calculateContextTokens, convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import { calculateContextTokens, convertToLlm, estimateTokens, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
 type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
+type SystemMessage = Extract<AgentMessage, { role: "system" }>;
 
-/** Tokens of the request that produced the reply with this timestamp, as {@link alignUsageWithRequest} counted them. */
-export type SentTokens = (timestamp: number) => number | undefined;
+/** Session entry recording the size of the request that produced a reply. */
+export const REQUEST_SIZE_ENTRY = "context-paging-request-size";
+export type RequestSize = { replyTimestamp: number; tokens: number };
+const MAX_REQUEST_SIZES = 256;
+
+function isRequestSize(data: unknown): data is RequestSize {
+	const value = data as Partial<RequestSize> | undefined;
+	return typeof value?.replyTimestamp === "number" && Number.isFinite(value.replyTimestamp)
+		&& typeof value.tokens === "number" && Number.isFinite(value.tokens) && value.tokens >= 0;
+}
+
+/**
+ * Size of each request sent, keyed by the timestamp of the reply it produced. A timestamp recorded
+ * twice identifies neither reply, so it has no size.
+ */
+export class RequestSizes {
+	private readonly sizes = new Map<number, number | undefined>();
+
+	/** Replaces the records with those saved on the active branch. */
+	load(branch: readonly SessionEntry[]): void {
+		this.sizes.clear();
+		for (const entry of branch) {
+			if (entry.type === "custom" && entry.customType === REQUEST_SIZE_ENTRY && isRequestSize(entry.data)) this.record(entry.data);
+		}
+	}
+
+	record({ replyTimestamp, tokens }: RequestSize): void {
+		this.sizes.set(replyTimestamp, this.sizes.has(replyTimestamp) ? undefined : tokens);
+		// Only recent replies can still anchor Pi's estimate.
+		if (this.sizes.size > MAX_REQUEST_SIZES) this.sizes.delete(this.sizes.keys().next().value!);
+	}
+
+	get(replyTimestamp: number): number | undefined {
+		return this.sizes.get(replyTimestamp);
+	}
+}
 
 export type AlignedRequest = {
 	messages: AgentMessage[];
@@ -12,26 +48,32 @@ export type AlignedRequest = {
 	sentTokens: number;
 };
 
-const providerCosts = new WeakMap<AgentMessage, number>();
-
 /**
- * Tokens a message adds to the provider request. Messages Pi does not send, such as `!!` output, add
- * none. Images also count as none: Pi's `images.blockImages` setting can replace them after this
- * runs, so paging cannot know their cost, and removing an image must never earn the reply more room.
+ * Tokens a non-system message adds to the provider request. Messages Pi does not send, such as `!!`
+ * output, add none. Images also count as none: Pi's `images.blockImages` setting can replace them
+ * after this runs, so paging cannot know their cost, and removing an image must never earn the reply
+ * more room.
  */
 function providerCost(message: AgentMessage): number {
-	const cached = providerCosts.get(message);
-	if (cached !== undefined) return cached;
 	// Pi's extension loader exposes no provider-side estimator. For converted messages,
 	// estimateTokens counts what Pi's reply cap counts.
-	const cost = convertToLlm([message]).reduce((total, provider) => {
+	return convertToLlm([message]).reduce((total, provider) => {
 		const withoutImages = (provider.role === "user" || provider.role === "toolResult") && Array.isArray(provider.content)
 			? { ...provider, content: provider.content.filter((block) => block.type !== "image") }
 			: provider;
 		return total + estimateTokens(withoutImages);
 	}, 0);
-	providerCosts.set(message, cost);
-	return cost;
+}
+
+/**
+ * Tokens of the system part, counted once in the merged form Pi builds with `getCurrentSystemMessage`.
+ * Most providers always send that form, and Pi switches to it once a `context` handler changes the
+ * request. Counting it the same way on both sides keeps a layout change from looking like removed
+ * history: text a later system message replaced, or tools it removed, are not counted.
+ */
+function systemCost(systems: readonly SystemMessage[]): number {
+	const head = getCurrentSystemMessage(systems);
+	return head ? estimateTokens(head as AgentMessage) : 0;
 }
 
 /** A finished reply whose usage Pi may read. */
@@ -46,6 +88,17 @@ function replyTimestampCounts(messages: readonly AgentMessage[]): Map<number, nu
 		if (message.role === "assistant") counts.set(message.timestamp, (counts.get(message.timestamp) ?? 0) + 1);
 	}
 	return counts;
+}
+
+/** Tokens of the whole request as {@link alignUsageWithRequest} counts them, to record without aligning. */
+export function requestTokens(messages: readonly AgentMessage[]): number {
+	const systems: SystemMessage[] = [];
+	let tokens = 0;
+	for (const message of messages) {
+		if (message.role === "system") systems.push(message);
+		else tokens += providerCost(message);
+	}
+	return tokens + systemCost(systems);
 }
 
 /**
@@ -63,24 +116,27 @@ function replyTimestampCounts(messages: readonly AgentMessage[]): Map<number, nu
  * A reply without a recorded size, for example from a session saved before paging recorded sizes,
  * also keeps its measured usage. That can leave Pi's cap too small, but never too large.
  */
-export function alignUsageWithRequest(messages: AgentMessage[], sentTokens: SentTokens): AlignedRequest {
+export function alignUsageWithRequest(messages: AgentMessage[], sizes: Pick<RequestSizes, "get">): AlignedRequest {
 	let counts: Map<number, number> | undefined;
 	let aligned: AgentMessage[] | undefined;
-	let prefixTokens = 0;
+	const systems: SystemMessage[] = [];
+	let messageTokens = 0;
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index]!;
 		const reply = measuredReply(message);
 		if (reply) {
 			counts ??= replyTimestampCounts(messages);
 			const measured = calculateContextTokens(reply.usage);
-			const sent = counts.get(reply.timestamp) === 1 ? sentTokens(reply.timestamp) : undefined;
+			const sent = counts.get(reply.timestamp) === 1 ? sizes.get(reply.timestamp) : undefined;
+			const prefixTokens = messageTokens + systemCost(systems);
 			const tokens = sent === undefined ? measured : Math.max(1, Math.round(measured - (sent - prefixTokens)));
 			if (tokens < measured) {
 				aligned ??= [...messages];
 				aligned[index] = { ...reply, usage: { ...reply.usage, input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens } };
 			}
 		}
-		prefixTokens += providerCost(message);
+		if (message.role === "system") systems.push(message);
+		else messageTokens += providerCost(message);
 	}
-	return { messages: aligned ?? messages, sentTokens: prefixTokens };
+	return { messages: aligned ?? messages, sentTokens: messageTokens + systemCost(systems) };
 }
