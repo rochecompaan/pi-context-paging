@@ -124,6 +124,11 @@ test("a rewritten assistant counts as saved only through a unique saved match", 
 	assert.deepEqual(tracker.outgoingOnly(
 		[movedFirst, structuredClone(savedPair[1]!), structuredClone(savedPair[2]!), structuredClone(savedPair[3]!)], savedPair),
 	[false, false, false, false]);
+	// A rewrite moved ahead of earlier exact matches stays outgoing-only.
+	const movedLater = rewritten(savedPair[2] as AssistantMessage, { model: "moved" });
+	assert.deepEqual(tracker.outgoingOnly(
+		[movedLater, structuredClone(savedPair[0]!), structuredClone(savedPair[1]!), structuredClone(savedPair[3]!)], savedPair),
+	[true, false, false, false]);
 
 	// Two candidates for one saved assistant are ambiguous, so neither inherits its provenance.
 	const twin = rewritten(saved[0] as AssistantMessage, { model: "twin" });
