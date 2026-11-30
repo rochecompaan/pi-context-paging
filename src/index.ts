@@ -18,6 +18,7 @@ import { HistoryNavigator } from "./navigator.ts";
 import { registerContextPagingTools, type HistorySnapshot } from "./tools.ts";
 import { contextPagingStats, reportedInputTokens, type InputTokenCount } from "./stats.ts";
 import { modelKey, requestLimits, RouteReports, type RequestLimits } from "./routed-model.ts";
+import { alignUsageWithRequest } from "./request-usage.ts";
 
 import {
 	resolveContextPagingSettings,
@@ -423,7 +424,10 @@ export default function contextPagingExtension(
 				ctx.ui.notify(outcome.message, outcome.level);
 			}
 			latestInput = { tokens: selection.estimatedTokens, estimated: true };
-			return { messages: selection.messages };
+			// Pi caps the reply from kept assistant usage, which still counts history a trim removed.
+			return { messages: selection.mode === "within-budget"
+				? selection.messages
+				: alignUsageWithRequest(selection.messages, selection.estimatedTokens) };
 		} catch (error) {
 			ctx.abort();
 			ctx.ui.notify(`Context paging aborted this provider call: ${errorMessage(error)}`, "error");

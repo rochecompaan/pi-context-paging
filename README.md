@@ -405,6 +405,11 @@ Paging estimates the token cost of a rewritten message locally instead of using 
 
 Duplicate, mismatched, and other orphan results still raise errors.
 
+Pi sets the reply limit from the token usage saved on the newest assistant message in the request.
+After paging removes history, that usage still counts the removed messages, and Pi would leave too little room for the reply.
+So in a paged request, paging sets the usage on each kept assistant message to match its estimate of the trimmed request.
+Only the request changes. The session keeps the measured usage.
+
 **The cut point.** A request within the budget needs no cut and no notice.
 When a request exceeds the budget, the extension removes the oldest history until the request is at or below the target.
 The size of the paging notice counts as part of the request.

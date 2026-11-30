@@ -7,6 +7,7 @@ import {
 	buildSessionProjection, estimateTokens,
 	type RegisteredCommand, type SessionBeforeForkEvent, type SessionBeforeSwitchEvent, type SessionBeforeTreeEvent,
 } from "@earendil-works/pi-coding-agent";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { ContextCutState } from "../src/context-cut.ts";
 import { ContextUsageTracker } from "../src/context-usage.ts";
 import { fixtureFromEntries, pagingFixture, type PagingFixture } from "./fixtures/context-cut.ts";
@@ -63,6 +64,8 @@ const isPagingNotice = (message: object) => marker(message).startsWith("[Context
 // Retention checks ignore the generated notice, which may quote evicted conversation.
 const hasMarker = (messages: readonly object[], value: string) => messages.some((message) => !isPagingNotice(message) && marker(message).includes(value));
 const hasNotice = (messages: readonly object[]) => messages.some(isPagingNotice);
+// A paged request rewrites kept assistant usage to its own estimate, so compare selections without it.
+const withoutUsage = (messages: readonly any[]) => messages.map(({ usage: _usage, ...message }) => message);
 const statusTokens = (usage: number, suffix: readonly object[]) =>
 	usage + suffix.reduce((sum, message) => sum + estimateTokens(message as any), 0);
 
@@ -556,6 +559,31 @@ test("replaying a cut after turn completion keeps a rewritten call and its repla
 	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
 	assert.equal(hasResultA(completed.messages), hasCallA(completed.messages), "the replayed cut keeps call A and result A paired");
 	assert.equal(hasMarker(completed.messages, "NEXT_REQUEST"), true);
+});
+
+test("after a trim, the usage Pi reads from kept assistant messages describes the trimmed request", async () => {
+	const harness = createHarness({
+		globalSettings: { contextPaging: { enabled: true, tokenBudget: 1_200, trimToTokens: 800 } },
+		projectTrusted: false,
+	});
+	// The reply was measured while the old request was still in context, so its usage counts it.
+	const staleUsage = { input: 1_100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 1_150 };
+	const midReply = assistant("MID_REPLY", staleUsage);
+	const messages = [
+		user(`OLD_REQUEST ${"x".repeat(4_000)}`), assistant("OLD_REPLY"),
+		user("MID_REQUEST"), midReply, user(`NEW_REQUEST ${"n".repeat(1_200)}`),
+	];
+	harness.setBranch(messages.map((message, index) => entry(`entry-${index}`, message)));
+
+	const selection = await emit(harness, "context", { messages }) as any;
+
+	assert.equal(harness.abortCalls(), 0, harness.notifications.map(({ message }) => message).join("\n"));
+	assert.equal(hasMarker(selection.messages, "OLD_REQUEST"), false, "paging trims the old request");
+	assert.equal(hasMarker(selection.messages, "MID_REPLY"), true);
+	// Pi caps the reply from this estimate, so it must not count the trimmed request.
+	assert.ok(estimateContextTokens(selection.messages).tokens <= 1_200,
+		`Pi estimates ${estimateContextTokens(selection.messages).tokens} tokens for a request within the 1,200-token budget`);
+	assert.deepEqual(midReply.usage, staleUsage, "the saved message keeps its measured usage");
 });
 
 test("uses measured anchors across repeated paged requests with a protected tool continuation", async () => {
@@ -1519,7 +1547,7 @@ for (const [stopReason, resetsCut] of [["error", false], ["aborted", false], ["s
 		assert.equal(prepares.mock.calls.at(-1)?.result, undefined);
 		assert.equal(resets.mock.calls.length, resetCount + (resetsCut ? 1 : 0));
 		assert.equal(hasMarker(retry.messages, "RESET_A request"), resetsCut);
-		if (!resetsCut) assert.deepEqual(retry.messages, anchored.messages);
+		if (!resetsCut) assert.deepEqual(withoutUsage(retry.messages), withoutUsage(anchored.messages));
 		assert.equal(harness.abortCalls(), 0);
 	});
 }
@@ -1580,7 +1608,7 @@ test("canceled compaction accounting fallback does not reset the cut", async (t)
 	await emit(harness, "session_before_compact", { reason: "manual" });
 	const fallback = await emit(harness, "context", { messages: structuredClone(incoming) }) as any;
 	assert.equal(prepares.mock.calls.at(-1)?.result, undefined);
-	assert.deepEqual(fallback.messages, anchored.messages);
+	assert.deepEqual(withoutUsage(fallback.messages), withoutUsage(anchored.messages));
 	assert.equal(hasMarker(fallback.messages, "RESET_A request"), false);
 	assert.equal(harness.abortCalls(), 0);
 });
@@ -1679,7 +1707,8 @@ test("records the raw-provenance fallback output and re-establishes accounting s
 	const fallback = await emit(harness, "context", { messages: fixture.input.messages }) as any;
 	assert.equal(hasMarker(fallback.messages, "turn-old-B payload"), true, "fallback cuts toward budget, not target");
 	assert.equal(records.mock.calls.length, before + 1);
-	assert.equal(records.mock.calls.at(-1)?.arguments[0], fallback.messages);
+	// The tracker records paging's selection; only the outgoing copy has rewritten usage.
+	assert.deepEqual(withoutUsage(records.mock.calls.at(-1)?.arguments[0] ?? []), withoutUsage(fallback.messages));
 	assert.deepEqual(records.mock.calls.at(-1)?.arguments[2], [], "unavailable canonical provenance is never invented");
 	assert.equal(commits.mock.calls.at(-1)?.arguments[0], undefined);
 
