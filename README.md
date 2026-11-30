@@ -405,13 +405,15 @@ Paging estimates the token cost of a rewritten message locally instead of using 
 
 Duplicate, mismatched, and other orphan results still raise errors.
 
-Pi sets the reply limit from the token usage saved on the newest assistant message in the request.
-After paging removes history, that usage still counts the removed messages, and Pi would leave too little room for the reply.
-An earlier extension that shrinks saved messages in its `context` handler causes the same problem.
-So in a paged request, paging sets the usage on each kept assistant message to match its estimate of the trimmed request.
-In a request within the budget, paging does this only when a message differs from the saved session and the change lowers the usage Pi reads.
-Paging leaves out messages that Pi does not send, such as `!!` shell output.
-Only the request changes. The session keeps the measured usage.
+Pi sets the reply limit from the token usage saved on one assistant message in the request, plus estimates of the messages after it.
+That usage was measured on the request that produced the reply.
+When paging or an earlier extension's `context` handler later removes or shortens messages before that reply, the usage still counts them, and Pi would leave too little room for the reply.
+So paging remembers the size of each request it sends.
+In the next request, it lowers the usage of each kept reply by how much the messages before that reply have shrunk.
+Extensions that run after paging can still change which reply Pi reads, so each reply gets its own value.
+Messages added after a reply change nothing, and messages Pi does not send, such as `!!` shell output, count for nothing.
+After a restart, paging has no recorded size. It compares the request with the saved session instead, and takes the larger of two values: the measured usage less what the request lost against the session, or its local estimate.
+Paging never raises the usage, so Pi's estimate can only fall. Only the request changes. The session keeps the measured usage.
 
 **The cut point.** A request within the budget needs no cut and no notice.
 When a request exceeds the budget, the extension removes the oldest history until the request is at or below the target.

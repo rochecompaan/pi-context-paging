@@ -18,7 +18,7 @@ import { HistoryNavigator } from "./navigator.ts";
 import { registerContextPagingTools, type HistorySnapshot } from "./tools.ts";
 import { contextPagingStats, reportedInputTokens, type InputTokenCount } from "./stats.ts";
 import { modelKey, requestLimits, RouteReports, type RequestLimits } from "./routed-model.ts";
-import { alignUsageAfterRewrite, alignUsageWithRequest } from "./request-usage.ts";
+import { alignUsageWithRequest, providerRequestTokens } from "./request-usage.ts";
 
 import {
 	resolveContextPagingSettings,
@@ -140,6 +140,9 @@ export default function contextPagingExtension(
 	let projectionWatermark: ProjectionWatermark | undefined;
 	let latestInput: InputTokenCount | undefined;
 	let pendingRotation: { trimToTokens?: number } | undefined;
+	// Size of each request paging sent, keyed by the timestamp of the reply it produced.
+	const sentTokensByReply = new Map<number, number>();
+	let pendingSentTokens: number | undefined;
 	const routeReports = new RouteReports(pi);
 	let limitsKey: string | undefined;
 	const warnedSettingPairs = new Set<string>();
@@ -150,6 +153,8 @@ export default function contextPagingExtension(
 		projectionWatermark = undefined;
 		latestInput = undefined;
 		pendingRotation = undefined;
+		sentTokensByReply.clear();
+		pendingSentTokens = undefined;
 	};
 	const warnAboutTrimTarget = (ctx: ExtensionContext) => {
 		const { tokenBudget, trimToTokens, trimToTokensExplicit } = modelSettings();
@@ -322,7 +327,13 @@ export default function contextPagingExtension(
 	});
 	// A request that ends before the context hook, such as a failed route, ends here.
 	pi.on("message_end", (event) => {
-		if (event.message.role === "assistant") routeReports.close();
+		if (event.message.role !== "assistant") return;
+		routeReports.close();
+		if (pendingSentTokens === undefined) return;
+		sentTokensByReply.set(event.message.timestamp, pendingSentTokens);
+		pendingSentTokens = undefined;
+		// Only recent replies can still anchor Pi's estimate.
+		if (sentTokensByReply.size > 256) sentTokensByReply.delete(sentTokensByReply.keys().next().value!);
 	});
 	pi.on("agent_end", () => {
 		routeReports.close();
@@ -414,6 +425,14 @@ export default function contextPagingExtension(
 				outgoingOnly,
 				rawHistoryItems,
 			});
+			// Pi caps the reply from kept assistant usage, which can still count messages that paging or an
+			// earlier handler removed. Build the outgoing copy before any state changes, so a failure here
+			// aborts without recording a selection that was never sent.
+			const outgoing = alignUsageWithRequest(selection.messages, residentTokens, {
+				sentTokens: (reply) => sentTokensByReply.get(reply.timestamp),
+				savedMessages: canonicalSessionMessages,
+			});
+			const sentTokens = providerRequestTokens(selection.messages, residentTokens);
 			// Unknown canonical provenance is an empty trusted subset, never the outgoing request.
 			usageTracker.recordSelection(selection.messages, residentTokens, canonicalSessionMessages ?? []);
 			cutState.commit(selection.cutState);
@@ -424,11 +443,8 @@ export default function contextPagingExtension(
 				ctx.ui.notify(outcome.message, outcome.level);
 			}
 			latestInput = { tokens: selection.estimatedTokens, estimated: true };
-			// Pi caps the reply from kept assistant usage, which still counts history that a trim or an
-			// earlier handler's rewrite removed.
-			return { messages: selection.mode === "within-budget"
-				? alignUsageAfterRewrite(selection.messages, selection.estimatedTokens, outgoingOnly?.some(Boolean) ?? false)
-				: alignUsageWithRequest(selection.messages, selection.estimatedTokens) };
+			pendingSentTokens = sentTokens;
+			return { messages: outgoing };
 		} catch (error) {
 			ctx.abort();
 			ctx.ui.notify(`Context paging aborted this provider call: ${errorMessage(error)}`, "error");
