@@ -154,8 +154,8 @@ export default function contextPagingExtension(
 		projectionWatermark = undefined;
 		latestInput = undefined;
 		pendingRotation = undefined;
-		// Recorded sizes stay: they describe what was sent with each reply, whichever model or branch is active.
-		pendingSentTokens = undefined;
+		// Recorded sizes, and the size waiting for a streaming reply, stay: they describe what was sent,
+		// whichever model is active. Pi allows a model switch while a reply streams.
 	};
 	const warnAboutTrimTarget = (ctx: ExtensionContext) => {
 		const { tokenBudget, trimToTokens, trimToTokensExplicit } = modelSettings();

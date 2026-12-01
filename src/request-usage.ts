@@ -82,7 +82,7 @@ function providerCost(message: AgentMessage): number {
  */
 function systemCost(systems: readonly SystemMessage[]): number {
 	const head = getCurrentSystemMessage(systems);
-	return head ? estimateTokens(head as AgentMessage) : 0;
+	return head ? estimateTokens(head) : 0;
 }
 
 /** A finished reply whose usage Pi may read. */
@@ -118,8 +118,8 @@ export function alignUsageWithRequest(messages: AgentMessage[], sizes: Pick<Requ
 	let counts: Map<number, number> | undefined;
 	let aligned: AgentMessage[] | undefined;
 	const systems: SystemMessage[] = [];
-	// Costed again only after a new system message.
-	let systemTokens: number | undefined = 0;
+	// Costed when a system message arrives, not for every reply.
+	let systemTokens = 0;
 	let messageTokens = 0;
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index]!;
@@ -128,8 +128,7 @@ export function alignUsageWithRequest(messages: AgentMessage[], sizes: Pick<Requ
 			counts ??= replyTimestampCounts(messages);
 			const sent = counts.get(reply.timestamp) === 1 ? sizes.get(reply.timestamp) : undefined;
 			const measured = calculateContextTokens(reply.usage);
-			systemTokens ??= sent === undefined ? undefined : systemCost(systems);
-			const tokens = sent === undefined ? measured : Math.max(1, Math.round(measured - (sent - messageTokens - systemTokens!)));
+			const tokens = sent === undefined ? measured : Math.max(1, Math.round(measured - (sent - messageTokens - systemTokens)));
 			if (tokens < measured) {
 				aligned ??= [...messages];
 				aligned[index] = { ...reply, usage: { ...reply.usage, input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens } };
@@ -137,8 +136,8 @@ export function alignUsageWithRequest(messages: AgentMessage[], sizes: Pick<Requ
 		}
 		if (message.role === "system") {
 			systems.push(message);
-			systemTokens = undefined;
+			systemTokens = systemCost(systems);
 		} else messageTokens += providerCost(message);
 	}
-	return { messages: aligned ?? messages, sentTokens: messageTokens + (systemTokens ?? systemCost(systems)) };
+	return { messages: aligned ?? messages, sentTokens: messageTokens + systemTokens };
 }

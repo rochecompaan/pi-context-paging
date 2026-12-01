@@ -767,6 +767,44 @@ test("thinking from an earlier turn earns no room when it is removed", async () 
 	assert.equal(piEstimate(sent), 1_000 - removed + estimateTokens(next as any));
 });
 
+test("a model switch while a reply streams keeps that reply's size", async () => {
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	const request = [SYSTEM, at(user("PROMPT"), 1)];
+	saveBranch(harness, request);
+	await send(harness, request);
+	await emit(harness, "model_select", {});
+	await endReply(harness, at(assistant("REPLY", usageOf(500)), 2));
+	assert.deepEqual(harness.branch().filter((item: any) => item.type === "custom").map((item: any) => item.data.replyTimestamp), [2]);
+});
+
+test("a timestamp recorded twice in the session gives that reply no size", async (t) => {
+	const { harness, second, reply } = await recordedTrim(t);
+	const record = harness.branch().find((item: any) => item.type === "custom");
+	const restarted = await restart([...harness.branch(), { ...record, id: "duplicate-record" }], TRIM_BUDGET);
+	const sent = await send(restarted, second);
+	assert.equal(sent.find((message: any) => marker(message) === "MID_REPLY"), reply);
+});
+
+test("every recorded reply is lowered, not only the newest", async () => {
+	const oldRequest = at(user(`OLD_REQUEST ${"o".repeat(4_000)}`), 1);
+	const first = [SYSTEM, oldRequest, at(user("FIRST"), 2)];
+	const firstReply = at(assistant("FIRST_REPLY", usageOf(1_100)), 3);
+	const second = [...first, firstReply, at(user("SECOND"), 4)];
+	const secondReply = at(assistant("SECOND_REPLY", usageOf(1_200)), 5);
+	const next = at(user("NEXT_REQUEST"), 6);
+	const harness = createHarness(pagingSettings(50_000, 40_000));
+	saveBranch(harness, first);
+	await send(harness, first);
+	await endReply(harness, firstReply);
+	await send(harness, second);
+	await endReply(harness, secondReply);
+	// An earlier handler deletes the old request before both replies.
+	const sent = await send(harness, [SYSTEM, ...second.slice(2), secondReply, next]);
+	const removed = estimateTokens(oldRequest as any);
+	assert.equal(sent.find((message: any) => marker(message) === "FIRST_REPLY").usage.totalTokens, 1_100 - removed);
+	assert.equal(sent.find((message: any) => marker(message) === "SECOND_REPLY").usage.totalTokens, 1_200 - removed);
+});
+
 test("request sizes survive a model switch", async () => {
 	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
 	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 2);

@@ -203,7 +203,7 @@ System messages are counted once, as the merged head `getCurrentSystemMessage` b
 In the outgoing copy, each kept reply's usage is lowered by how much the messages before it shrank since it was measured. No usage is raised.
 The same pass totals the request. `message_end` records that total against the reply's timestamp, for replies whose usage Pi may read.
 `RequestSizes` keeps up to 256 records in memory, and `index.ts` saves each one as a `context-paging-request-size` custom entry. Pi calls extension `message_end` handlers before it saves the reply, so the entry precedes its reply.
-Session start and tree navigation reload the records from the active branch. Model, route and compaction resets keep them, because they describe what was sent, not the active model.
+Session start and tree navigation reload the records from the active branch. Model, route and compaction resets keep them, and the size waiting for a streaming reply, because they describe what was sent, not the active model. Pi allows a model switch while a reply streams.
 A timestamp shared by two replies, in the request or the records, identifies neither. A reply without a record keeps its measured usage, which can leave the cap too small but never too large.
 These are the only session entries paging writes. History projection ignores custom entries.
 The session and the usage tracker keep measured usage. A failure in this step warns and sends measured usage.
