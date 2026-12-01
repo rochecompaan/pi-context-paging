@@ -805,6 +805,17 @@ test("every recorded reply is lowered, not only the newest", async () => {
 	assert.equal(sent.find((message: any) => marker(message) === "SECOND_REPLY").usage.totalTokens, 1_200 - removed);
 });
 
+test("past the record limit, the oldest sizes are dropped and the newest kept", async (t) => {
+	const { harness, second, sent } = await recordedTrim(t);
+	const record = harness.branch().find((item: any) => item.type === "custom");
+	// Older records for replies not in the request, saved before the real one.
+	const older = Array.from({ length: 300 }, (_, index) => ({
+		...record, id: `older-${index}`, data: { replyTimestamp: 1_000_000 + index, tokens: 1 },
+	}));
+	const restarted = await restart([...older, ...harness.branch()], TRIM_BUDGET);
+	assert.deepEqual(await send(restarted, second), sent, "the newest record still lowers usage");
+});
+
 test("request sizes survive a model switch", async () => {
 	const prompt = at(user(`SKILL_PROMPT ${"k".repeat(8_000)}`), 1);
 	const reply = at(assistant("SKILL_REPLY", usageOf(2_500)), 2);

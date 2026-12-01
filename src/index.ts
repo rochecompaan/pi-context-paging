@@ -184,7 +184,7 @@ export default function contextPagingExtension(
 	let omittedFailureEntries = new Set<string>();
 	let canonicalSessionMessages: AgentMessage[] | undefined;
 	let restoredInterruptedEntryIds = new Set<string>();
-	const refresh = (ctx: ExtensionContext, restoring = false, branch = ctx.sessionManager.getBranch()): HistoryItem[] => {
+	const refresh = (ctx: ExtensionContext, restoring = false, branch: readonly SessionEntry[] = ctx.sessionManager.getBranch()): HistoryItem[] => {
 		if (restoring) restoredInterruptedEntryIds = new Set();
 		const edits = branchEdits(branch);
 		if (edits.invalidating.some((id) => !invalidatingBranchEntries.has(id))) resetPagingState();
@@ -224,7 +224,7 @@ export default function contextPagingExtension(
 	};
 	const refreshSafely = (ctx: ExtensionContext, restoring = false, branch?: readonly SessionEntry[]) => {
 		try {
-			refresh(ctx, restoring, branch ? [...branch] : undefined);
+			refresh(ctx, restoring, branch);
 		} catch (error) {
 			usageTracker.clear();
 			canonicalSessionMessages = undefined;
